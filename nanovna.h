@@ -326,6 +326,7 @@ typedef struct {
   int16_t h;
 } remote_region_t;
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
+void send_levels(void);              // of the finished sweep, to a PC that asked for them
 extern bool remote_touch_unseen;    // a remote touch the UI did not see yet, also if it is released already
 void ui_remote_jog(int button);      // 0 = left, 1 = right, 2 = click
 #endif

@@ -364,6 +364,9 @@ static THD_FUNCTION(Thread1, arg)
     // Process collected data, calculate trace coordinates and plot only if scan
     // completed
     if (completed) {
+#if defined(__REMOTE_DESKTOP__) && defined(TINYSA4)
+      send_levels();
+#endif
       // Enable traces at sweep complete for redraw
       if (enable_after_complete){
         TRACE_ENABLE(enable_after_complete);
@@ -1097,6 +1100,44 @@ VNA_SHELL_FUNCTION(cmd_refresh)
     auto_capture = m;
   }
 }
+
+#ifdef TINYSA4
+// "levels on" sends the levels of every sweep besides the screen: a region "levl" with x = RBW in
+// kHz * 10 and w = points, then u64 first and last frequency in Hz, and one byte per point: dBm + 200
+static bool remote_levels = false;
+
+void send_levels(void)
+{
+  if (!remote_levels || !auto_capture || !shell_stream || SDU1.config->usbp->state != USB_ACTIVE)
+    return;
+  if (!MODE_INPUT(setting.mode) || FREQ_IS_CW())
+    return;
+  remote_region_t rd = {"levl\r\n", (int16_t)actual_rbw_x10, 0, sweep_points, 1};
+  freq_t range[2] = {getFrequency(0), getFrequency(sweep_points - 1)};
+  uint8_t level[32];
+  shell_stream_lock();
+  bool ok = region_write(&rd, sizeof(rd)) && region_write(range, sizeof(range));
+  for (int i = 0, n; ok && i < sweep_points; i += n) {
+    n = sweep_points - i < (int)sizeof(level) ? sweep_points - i : (int)sizeof(level);
+    for (int j = 0; j < n; j++) {
+      int dbm = (int)(temp_t[i + j] + 200.5f);    // as measured, before the calculations of the traces
+      level[j] = dbm < 0 ? 0 : dbm > 255 ? 255 : dbm;
+    }
+    ok = region_write(level, n);
+  }
+  if (ok)
+    region_write("ch> ", 4);
+  shell_stream_unlock();
+}
+
+VNA_SHELL_FUNCTION(cmd_levels)
+{
+  int m = generic_option_cmd("levels", "off|on", argc, argv[0]);
+  if (m >= 0)
+    remote_levels = m;
+}
+#endif
+
 VNA_SHELL_FUNCTION(cmd_touch)
 {
   if (argc != 2) return;
@@ -3040,6 +3081,7 @@ static const VNAShellCommand commands[] =
     {"release"     , cmd_release     , CMD_DISK_OK | CMD_BACKGROUND},
     {"jog"         , cmd_jog         , CMD_DISK_OK | CMD_BACKGROUND},
 #ifdef TINYSA4
+    {"levels"      , cmd_levels      , CMD_DISK_OK | CMD_BACKGROUND},
     {"snapshot"    , cmd_snapshot    , CMD_WAIT_MUTEX | CMD_RUN_IN_UI},
 #endif
 #endif
