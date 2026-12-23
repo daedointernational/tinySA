@@ -140,6 +140,7 @@ uint16_t set_rbw(uint16_t WISH);
 void set_calibration_freq(int freq);
 #ifdef __FAST_SWEEP__
 void SI4432_Fill(int s, int start);
+void SI4432_Fill_clear(void);
 void SI4432_trigger_fill(int s, uint8_t trigger_lvl, int up_direction, int trigger_mode);
 #if 0
 int SI4432_is_fast_mode(void);
@@ -161,6 +162,12 @@ void   ADF4351_Setup(void);
 void ADF4351_WriteRegister32(int channel, const uint32_t value);
 void ADF4351_Latch(void);
 uint64_t ADF4351_set_frequency(int channel, uint64_t freq);
+typedef struct {
+  freq_t actual;                        // frequency the setting gives
+  uint16_t N, frac, out_div;
+} ADF4351_plan_t;
+freq_t ADF4351_plan_frequency(uint64_t freqHz, ADF4351_plan_t *p);
+freq_t ADF4351_commit_frequency(const ADF4351_plan_t *p);
 uint64_t ADF4351_prepare_frequency(int channel, uint64_t freq);
 //int ADF4351_set_frequency_with_offset(uint32_t freq, int offset, uint8_t drive_strength);
 void ADF4351_Set(int channel);
@@ -194,6 +201,7 @@ extern si446x_info_t SI4463_info;
 pureRSSI_t getSI4463_RSSI_correction(void);
 void Si446x_getInfo(si446x_info_t* info);
 void SI446x_Fill(int s, int start);
+void SI446x_Fill_clear(void);
 void SI446x_trigger_fill(int s, uint8_t trigger_lvl, int up_direction, int trigger_mode);
 void SI4463_init(void);
 void set_calibration_freq(int freq);

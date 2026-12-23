@@ -709,6 +709,11 @@ void SI4432_Fill(int s, int start)
   buf_end = sweep_points - 1;
   buf_read = true;
 }
+
+void SI4432_Fill_clear(void)            // drop the samples a zero span reader did not use
+{
+  buf_read = false;
+}
 #endif
 
 #ifdef __LISTEN__
@@ -755,7 +760,9 @@ void SI4432_Listen(int s)
   uint16_t sel = SI_nSEL[SI4432_Sel];
   uint8_t max = 0;
   uint16_t count = 0;
-  operation_requested = OP_NONE;
+  chSysLock();
+  operation_requested &= ~(OP_LEVER|OP_TOUCH);  // keep a console request, its command is waiting
+  chSysUnlock();
   do {
       uint8_t v;
       palClearPad(GPIOC, sel);

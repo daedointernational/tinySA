@@ -40,6 +40,9 @@ int32_t frequencyExtra;
 
 static BaseSequentialStream *shell_stream;
 threads_queue_t shell_thread;
+#ifdef __USE_USB_MSC__
+volatile bool shell_direct_cmd = false;  // Shell thread executes a command itself (not in the sweep thread)
+#endif
 
 // Shell new line
 #define VNA_SHELL_NEWLINE_STR    "\r\n"
@@ -60,6 +63,24 @@ char shell_line[VNA_SHELL_MAX_LENGTH];
 char *shell_args[VNA_SHELL_MAX_ARGUMENTS + 1];
 uint16_t shell_nargs;
 static volatile vna_shellcmd_t  shell_function = 0;
+static volatile uint8_t shell_function_flags; // CMD_xxx of shell_function: CMD_RUN_IN_UI also runs it in a UI wait loop
+
+// Some commands can executed only in sweep thread, not in main cycle
+#define CMD_WAIT_MUTEX  1
+#define CMD_RUN_IN_LOAD 2
+#define CMD_RUN_IN_UI   4
+#ifdef __USE_USB_MSC__
+#define CMD_DISK_OK     8     // allowed in USB DISK mode, does not use SPI1 or spi_buffer
+#else
+#define CMD_DISK_OK     0
+#endif
+#ifdef __UI_OFF__
+#define CMD_UI_ON       16    // needs the user at the tinySA: ui on before it runs (with CMD_WAIT_MUTEX)
+#define CMD_BINARY      32    // binary reply: no "ui on" notice in front of it
+#else
+#define CMD_UI_ON       0
+#define CMD_BINARY      0
+#endif
 
 //#define ENABLED_DUMP
 // Allow get threads debug info
@@ -86,6 +107,7 @@ void update_frequencies(void);
 static void set_frequencies(freq_t start, freq_t stop, uint16_t points);
 static bool sweep(bool break_on_operation);
 static long_t my_atoi(const char *p);
+static bool shell_check_connect(void);
 
 uint8_t sweep_mode = SWEEP_ENABLE;
 uint16_t sweep_once_count = 1;
@@ -93,7 +115,7 @@ uint16_t redraw_request = 0; // contains REDRAW_XXX flags
 // Version text, displayed in Config->Version menu, also send by info command
 const char * const info_about[]={
   BOARD_NAME,
-  "2019-2024 Copyright @Erik Kaashoek",
+  "2019-2026 Copyright @Erik Kaashoek",
   "2016-2020 Copyright @edy555",
   "SW licensed under GPL. See: https://github.com/erikkaashoek/tinySA",
   "Version: " VERSION,
@@ -140,6 +162,54 @@ systime_t restart_interval = 0;
 static THD_WORKING_AREA(waThread1, 768);
 bool has_esd = false;
 #endif
+// Run the console command the shell thread handed over. Always in the sweep thread, so a command
+// never uses the LCD at the same time as the screen (two threads on the SPI DMA hang the tinySA).
+// ui_wait: called from a loop that waits for the user (keypad, version screen, "touch to continue"),
+// there only a CMD_RUN_IN_UI command (capture) runs, the others wait for the sweep loop.
+void shell_run_pending(bool ui_wait)
+{
+  chSysLock();
+  vna_shellcmd_t local_func = shell_function;
+  uint8_t local_flags = shell_function_flags;
+  if (ui_wait && !(local_flags & CMD_RUN_IN_UI))
+    local_func = 0;
+  else {
+    shell_function = 0;
+    shell_function_flags = 0;
+    // The shell sets OP_CONSOLE together with shell_function, a request without a
+    // command (direct command, timed out command) has done its job: the sweep stopped
+    operation_requested &= ~OP_CONSOLE;
+  }
+  chSysUnlock();
+
+  if (local_func) {
+    if (!ui_wait)                  // a UI wait loop keeps a pending touch or lever event
+      operation_requested = OP_NONE; // otherwise commands will be aborted
+#ifdef __UI_OFF__
+    if (local_flags & CMD_UI_ON)   // the command needs the user at the tinySA
+      set_ui(true);
+#endif
+    local_func(shell_nargs - 1, &shell_args[1]);
+
+    if (ui_wait || operation_requested == OP_NONE) // Don't prompt if aborted
+      shell_printf(VNA_SHELL_PROMPT_STR);
+
+    // Resume shell thread
+    if (!abort_enabled) {
+      chSysLock();
+      osalThreadDequeueNextI(&shell_thread, MSG_OK);
+      chSysUnlock();
+    }
+
+    if (dirty && !ui_wait) {      // not over the screen that waits
+      if (MODE_OUTPUT(setting.mode))
+        draw_menu();    // update screen if in output mode and dirty
+      else
+        redraw_request |= REDRAW_CAL_STATUS | REDRAW_AREA | REDRAW_FREQUENCY;
+    }
+  }
+}
+
 static THD_FUNCTION(Thread1, arg)
 {
   (void)arg;
@@ -160,8 +230,13 @@ static THD_FUNCTION(Thread1, arg)
 
   while (1) {
 //  START_PROFILE
-    if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
-      backup_t b;
+    if ((sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE))
+#ifdef __PULSE_CAL__
+        && !pulse_cal_hold()                    // the PULSE CAL result is shown
+#endif
+       ) {
+      /* Initialize the reserved byte covered by the checksum too. */
+      backup_t b = {0};
       b.data.frequency0 = setting.frequency0;
       b.data.frequency1 = setting.frequency1;
       if (setting.auto_attenuation)
@@ -253,47 +328,37 @@ static THD_FUNCTION(Thread1, arg)
         calibrate_harmonic();
         sweep_mode = SWEEP_ENABLE;
 #endif
+#ifdef __PULSE_CAL__
+      } else if (sweep_mode & SWEEP_PULSE_CAL) {
+        sweep_mode = SWEEP_ENABLE;              // sweeping again when the APPLY menu is left
+        pulse_cal_run();
+#endif
       } else {
 //      if (setting.mode != -1)
         __WFI();
     }
 //  STOP_PROFILE
-    // Run Shell command in sweep thread
-    vna_shellcmd_t local_func;
-
-    chSysLock();
-    local_func = shell_function;
-    shell_function = 0;
-    chSysUnlock();
-
-    if (local_func) {
-      operation_requested = OP_NONE; // otherwise commands will be aborted
-      local_func(shell_nargs - 1, &shell_args[1]);
-
-      if (operation_requested == OP_NONE) // Don't prompt if aborted
-        shell_printf(VNA_SHELL_PROMPT_STR);
-
-      // Resume shell thread
-      if (!abort_enabled) {
-        chSysLock();
-        osalThreadDequeueNextI(&shell_thread, MSG_OK);
-        chSysUnlock();
-      }
-
-      if (dirty) {
-        if (MODE_OUTPUT(setting.mode))
-          draw_menu();    // update screen if in output mode and dirty
-        else
-          redraw_request |= REDRAW_CAL_STATUS | REDRAW_AREA | REDRAW_FREQUENCY;
-      }
+    shell_run_pending(false);
+#ifdef __USE_USB_MSC__
+    // "usbdisk on" from the shell
+    if (msc_enter_request) {
+      msc_enter_request = false;
+      operation_requested = OP_NONE;
+      usb_disk_mode();
     }
+#endif
+#ifdef __UI_OFF__
+    // An unplugged tinySA must not stay blind. The USB suspend also stops the endless sweep of
+    // an output mode (usbcfg.c), else this would only run after the next touch or command.
+    if (ui_off && !shell_check_connect()) {
+      set_ui(true);
+      ui_on_notice = false;                 // no PC to tell
+    }
+#endif
 //    START_PROFILE
     // Process UI inputs
-    if (!(sweep_mode & SWEEP_SELFTEST)) {
-      sweep_mode|= SWEEP_UI_MODE;
+    if (!(sweep_mode & SWEEP_SELFTEST))
       ui_process();
-      sweep_mode&=~SWEEP_UI_MODE;
-    }
     // Process collected data, calculate trace coordinates and plot only if scan
     // completed
     if (completed) {
@@ -566,15 +631,14 @@ VNA_SHELL_FUNCTION(cmd_reset)
 {
   (void)argc;
   (void)argv;
-#ifndef TINYSA4
   if (argc == 1) {
     if (get_str_index(argv[0], "dfu") == 0) {
       shell_printf("Performing reset to DFU mode\r\n");
+      chThdSleepMilliseconds(100);        // let USB send the text
       enter_dfu();
       return;
     }
   }
-#endif
   shell_printf("Performing reset\r\n");
   rccEnableWWDG(FALSE);
   WWDG->CFR = 0x60;
@@ -583,12 +647,6 @@ VNA_SHELL_FUNCTION(cmd_reset)
   /* wait forever */
   while (1)
     ;
-}
-
-int set_frequency(freq_t freq)
-{
-  (void) freq;
-  return 1;
 }
 
 // Use macro, std isdigit more big
@@ -713,15 +771,10 @@ my_atof(const char *p)
 VNA_SHELL_FUNCTION(cmd_freq)
 {
   if (argc != 1 || argv[0][0] == '?') {
-    goto usage;
+    usage_printf("freq {frequency(Hz)}\r\n");
+    return;
   }
-  freq_t freq = my_atoui(argv[0]);
-
-  pause_sweep();
-  set_frequency(freq);
-  return;
-usage:
-  usage_printf("freq {frequency(Hz)}\r\n");
+  set_sweep_frequency(ST_CW, my_atoui(argv[0]));   // same as sweep cw
 }
 
 #ifdef __USE_RTC__
@@ -951,16 +1004,12 @@ VNA_SHELL_FUNCTION(cmd_menu)
 }
 
 uint8_t remote_text = false;
+uint8_t keypad_open = false;        // set by ui.c while the sweep thread waits for keypad input
 VNA_SHELL_FUNCTION(cmd_text)
 {
   if (argc!= 1)
     return;
-  char *p = argv[0];
-  char *t = kp_buf;
-  while (*p) {
-    *t++ = *p++;
-  }
-  *t = 0;
+  ui_set_keypad_text(argv[0]);
   uistat.value = my_atof(kp_buf);
   uistat.freq_value = my_atoui(kp_buf);
   set_numeric_value();
@@ -977,10 +1026,21 @@ VNA_SHELL_FUNCTION(cmd_remark)
 #ifdef __REMOTE_DESKTOP__
 uint8_t remote_mouse_down = false;
 uint8_t auto_capture = false;
+#ifdef __REFRESH_RLE__
+uint8_t remote_hold = false;
+static bool send_region_rle8(remote_region_t *rd, const pixel_t *px);
+#endif
 
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size)
 {
+#ifdef __REFRESH_RLE__
+  if (remote_hold) return;
+#endif
   if (SDU1.config->usbp->state == USB_ACTIVE) {
+#ifdef __REFRESH_RLE__
+    if (auto_capture == 2 && rd->new_str[0] == 'b' && send_region_rle8(rd, (const pixel_t *)buf))
+      return;
+#endif
     streamWrite(shell_stream, (void*) rd, sizeof(remote_region_t));
     streamWrite(shell_stream, (void*) buf, size);
     streamWrite(shell_stream, (void*)"ch> ", 4);
@@ -992,7 +1052,11 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size)
 VNA_SHELL_FUNCTION(cmd_refresh)
 {
 // read pixel count at one time (PART*2 bytes required for read buffer)
+#ifdef __REFRESH_RLE__
+  int m = generic_option_cmd("refresh", "off|on|rle", argc, argv[0]);
+#else
   int m = generic_option_cmd("refresh", "off|on", argc, argv[0]);
+#endif
   if (m>=0) {
     auto_capture = m;
   }
@@ -1015,20 +1079,228 @@ VNA_SHELL_FUNCTION(cmd_release)
 
 #endif
 
+#ifdef __UI_OFF__
+VNA_SHELL_FUNCTION(cmd_ui)
+{
+  if (argc == 0) {
+    shell_printf("ui %s" VNA_SHELL_NEWLINE_STR, ui_off ? "off" : "on");
+    return;
+  }
+  int m = get_str_index(argv[0], "off|on");
+  if (m < 0 || argc > 2 || (argc == 2 && m)) {
+    usage_printf("ui [off [\"text\"]|on]" VNA_SHELL_NEWLINE_STR);
+    return;
+  }
+  if (argc == 2)
+    set_ui_text(argv[1]);           // a line under the message, e.g. "Tracking generator"
+  else
+    set_ui(m);
+  ui_on_notice = false;             // the PC asked for it
+}
+#endif
+
+#ifdef TINYSA4
+// Row y of the screen for a capture, y counting up from 0: the screen is read as one DMA stream,
+// the next row into the other half of buf (2 * LCD_WIDTH pixels) while the caller uses row y.
+// A caller leaving before the last row ends the stream with ili9341_read_memory_end().
+static uint16_t *capture_read_row(uint16_t *buf, int y)
+{
+  if (y == 0) {
+    ili9341_read_memory_start(0, 0, LCD_WIDTH, LCD_HEIGHT);
+    ili9341_read_memory_next(buf, LCD_WIDTH);
+  }
+  if (y + 1 < LCD_HEIGHT)
+    ili9341_read_memory_next(&buf[((y + 1) & 1) * LCD_WIDTH], LCD_WIDTH);
+  else
+    ili9341_read_memory_end();
+  return &buf[(y & 1) * LCD_WIDTH];
+}
+#endif
+
+#ifdef __CAPTURE_RLE8__
+/*
+ * Screen capture in the NanoVNA-D (DiSlord) RLE8 format, sent by "capture" with any argument:
+ *   "BM", u16 width, u16 height, u8 8 (bits per pixel), u8 1 (compression),
+ *   u16 palette size in bytes, palette (pixels as read from the LCD),
+ *   then for every row u16 size + the PackBits packed palette indices of the row
+ * The palette holds all colours the tinySA draws (see plot_capture_colors()), so the screen is read once.
+ * Other content (image viewer, display test) sets capture_verify: the screen is read twice to add its colours.
+ */
+#define CAPTURE_PALETTE_SIZE  256
+bool capture_verify = false;
+static uint16_t capture_palette[CAPTURE_PALETTE_SIZE];    // sorted
+static uint16_t capture_colors;
+
+// Position of colour c in the sorted palette, or where it has to be inserted
+static int capture_palette_find(uint16_t c)
+{
+  int lo = 0, hi = capture_colors;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2;
+    if (capture_palette[mid] < c) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Returns false if the palette is full
+bool capture_palette_add(uint16_t c)
+{
+  int i = capture_palette_find(c);
+  if (i < capture_colors && capture_palette[i] == c)
+    return true;
+  if (capture_colors >= CAPTURE_PALETTE_SIZE)
+    return false;
+  memmove(&capture_palette[i + 1], &capture_palette[i], (capture_colors - i) * sizeof(uint16_t));
+  capture_palette[i] = c;
+  capture_colors++;
+  return true;
+}
+
+// PackBits (DiSlord, NanoVNA-D common.c), returns the packed size, at most size + size / 128 + 1
+static int packbits(const uint8_t *source, uint8_t *dest, int size)
+{
+  int i = 0, rle, l, pk = 0, sz = -1;
+  while (i < size) {
+    l = size - i;
+    if (l > 128) l = 128;                               // limit a run to 128 bytes
+    uint8_t c = source[i++];
+    for (rle = 0; --l && c == source[i + rle];) rle++;  // run of rle + 1 bytes
+    if (sz >= 0 && rle < 2) rle = 0;                    // keep runs shorter than 3 in the literal block
+    else if (sz < 0 || rle > 0) sz = pk++;              // start a new block
+    dest[pk++] = c;
+    if (rle > 0) {i += rle; dest[sz] = -rle;}           // run block done
+    else if ((dest[sz] = pk - sz - 2) < 127)            // extend the literal block up to 128 bytes
+      continue;
+    sz = -1;
+  }
+  return pk;
+}
+
+// Returns false, with nothing sent, if the screen has too many colours
+static bool capture_rle8(void)
+{
+#if SPI_BUFFER_SIZE < (256 + 2*LCD_WIDTH)
+#error "Low size of spi_buffer for capture_rle8"
+#endif
+#ifdef __USE_SD_CARD__
+  _Static_assert((256 + 2*LCD_WIDTH) * sizeof(pixel_t) <= SPI_BUFFER_SIZE * sizeof(pixel_t) - sizeof(FATFS) - sizeof(FIL),
+                 "capture_rle8 buffers overlap the FatFs objects at the end of spi_buffer");
+#endif
+  static const struct {uint16_t header, width, height; uint8_t bit_per_pixel, compression;}
+    rle8_header = {0x4D42, LCD_WIDTH, LCD_HEIGHT, 8, 1};
+  // spi_buffer: u16 size + packed row (at most 2 + LCD_WIDTH + LCD_WIDTH/128 + 1 bytes), then the
+  // two row buffers of capture_read_row(). A row is replaced by its indices in place.
+  uint16_t *packed = spi_buffer;
+  uint16_t *rows   = &spi_buffer[256];
+  capture_colors = 0;
+  for (int i = 0; i < MAX_PALETTE; i++)
+    capture_palette_add(GET_PALTETTE_COLOR(i));
+  plot_capture_colors();
+  // With other content on the screen first add the colours on it (pass 0), then send (pass 1)
+  for (int pass = capture_verify ? 0 : 1; pass < 2; pass++) {
+    uint16_t colors = capture_colors, c = capture_palette[0];
+    int i = 0;
+    if (pass == 1) {
+      uint16_t size = capture_colors * sizeof(uint16_t);
+      streamWrite(shell_stream, (void *)&rle8_header, sizeof(rle8_header));
+      streamWrite(shell_stream, (void *)&size, sizeof(size));
+      streamWrite(shell_stream, (void *)capture_palette, size);
+    }
+    for (int y = 0; y < LCD_HEIGHT; y++) {
+      uint16_t *row = capture_read_row(rows, y);
+      if (pass == 0) {
+        for (int x = 0; x < LCD_WIDTH; x++)
+          if (row[x] != c && !capture_palette_add(c = row[x])) {
+            if (y + 1 < LCD_HEIGHT)
+              ili9341_read_memory_end();
+            return false;
+          }
+        continue;
+      }
+      uint8_t *index = (uint8_t *)row;
+      for (int x = 0; x < LCD_WIDTH; x++) {
+        if (row[x] != c) {
+          c = row[x];
+          i = capture_palette_find(c);
+          if (i >= capture_colors || capture_palette[i] != c) {
+            i = 0;                      // not in the palette: the next capture reads the screen twice
+            capture_verify = true;
+          }
+        }
+        index[x] = i;
+      }
+      packed[0] = packbits(index, (uint8_t *)&packed[1], LCD_WIDTH);
+      streamWrite(shell_stream, (void *)packed, packed[0] + sizeof(uint16_t));
+    }
+    if (pass == 0 && capture_colors == colors)  // nothing new, the other content is gone
+      capture_verify = false;
+  }
+  return true;
+}
+
+#ifdef __REFRESH_RLE__
+/*
+ * "refresh rle": a bulk push of 256 pixels or more is sent RLE8 packed with its own palette:
+ *   "rle8\r\n", x, y, w, h, u16 palette size in bytes, palette, then the palette indices of all
+ *   w * h pixels as one PackBits stream without lengths (the receiver unpacks until it has w * h),
+ *   so runs of background continue over the rows. Smaller pushes fit the USB queue and stay "bulk",
+ *   as do regions with too many colours to get smaller.
+ */
+static uint16_t rle8_buf[32 + LCD_WIDTH / 2];          // packed part, its indices from byte 64
+static bool send_region_rle8(remote_region_t *rd, const pixel_t *px)
+{
+  int n = rd->w * rd->h, i = 0, k, m, x;
+  pixel_t c = ~px[0];
+  if (n < 256)
+    return false;
+  capture_colors = 0;
+  for (x = 0; x < n; x++)                              // the palette of the region
+    if (px[x] != c && !capture_palette_add(c = px[x]))
+      return false;
+  if (2 * capture_colors + n / 64 + 2 > n)             // packed it could be larger than raw
+    return false;
+  uint16_t size = capture_colors * sizeof(pixel_t);
+  memcpy(rd->new_str, "rle8\r\n", sizeof(rd->new_str));
+  streamWrite(shell_stream, (void *)rd, sizeof(remote_region_t));
+  streamWrite(shell_stream, (void *)&size, sizeof(size));
+  streamWrite(shell_stream, (void *)capture_palette, size);
+  uint8_t *index = (uint8_t *)&rle8_buf[32];
+  for (k = 0, c = ~px[0]; k < n; k += m) {             // LCD_WIDTH indices at a time, packed in place
+    m = n - k < LCD_WIDTH ? n - k : LCD_WIDTH;
+    for (x = 0; x < m; x++, px++) {
+      if (*px != c)
+        i = capture_palette_find(c = *px);
+      index[x] = i;
+    }
+    streamWrite(shell_stream, (void *)rle8_buf, packbits(index, (uint8_t *)rle8_buf, m));
+  }
+  streamWrite(shell_stream, (void *)"ch> ", 4);
+  return true;
+}
+#endif
+#endif
+
 VNA_SHELL_FUNCTION(cmd_capture)
 {
   // read pixel count at one time (PART*2 bytes required for read buffer)
   (void)argc;
   (void)argv;
+#ifdef __CAPTURE_RLE8__
+  if (argc > 0 && capture_rle8())       // any argument as in NanoVNA-D, raw if the screen has too many colours
+    return;
+#endif
   int y;
-#ifdef TINYSA4  
+#ifdef TINYSA4
 #if SPI_BUFFER_SIZE < (2*LCD_WIDTH)
 #error "Low size of spi_buffer for cmd_capture"
 #endif
+  // DMA reads the next row while USB sends this one
+  for (y = 0; y < LCD_HEIGHT; y++)
+    streamWrite(shell_stream, (void*)capture_read_row(spi_buffer, y), LCD_WIDTH * sizeof(uint16_t));
 #else
 #if SPI_BUFFER_SIZE < (3*LCD_WIDTH + 1)
 #error "Low size of spi_buffer for cmd_capture"
-#endif
 #endif
   // read 2 row pixel time (read buffer limit by 2/3 + 1 from spi_buffer size)
   for (y = 0; y < LCD_HEIGHT; y += 2) {
@@ -1037,6 +1309,7 @@ VNA_SHELL_FUNCTION(cmd_capture)
     ili9341_read_memory(0, y, LCD_WIDTH, 2, spi_buffer);
     streamWrite(shell_stream, (void*)buf, 2 * LCD_WIDTH * sizeof(uint16_t));
   }
+#endif
 }
 
 #ifdef ENABLE_SD_CARD_CMD
@@ -1087,7 +1360,7 @@ VNA_SHELL_FUNCTION(cmd_sd_read)
   char *buf = (char *)spi_buffer;
   if (argc != 1 || argv[0][0] == '?')
   {
-     usage_printf("usage: sd_read {filename}\r\n");
+     usage_printf("sd_read {filename}\r\n");
      return;
   }
   const char *filename = argv[0];
@@ -1139,6 +1412,64 @@ VNA_SHELL_FUNCTION(cmd_sd_delete)
 }
 #endif
 
+#ifdef __USE_USB_MSC__
+// USB DISK mode: SD card as USB mass storage, runs in the sweep thread until "usbdisk off"
+VNA_SHELL_FUNCTION(cmd_usbdisk)
+{
+  if (argc == 0) {
+    shell_printf("%s\r\n", msc_disk_mode ? "on" : "off");
+    return;
+  }
+  int m = generic_option_cmd("usbdisk", "off|on", argc, argv[0]);
+  if (m == 1 && !msc_disk_mode) {
+    chSysLock();
+    msc_enter_request = true;
+    operation_requested|=OP_CONSOLE;      // abort the current sweep
+    chSysUnlock();
+  } else if (m == 0 && msc_disk_mode)
+    msc_exit_request = true;
+}
+#endif
+
+#ifdef __SD_FIRMWARE_UPDATE__
+// Firmware update from the SD card (fw_update.c), runs in the sweep thread
+//   fwupdate                   version, size and CRC32 of the running firmware
+//   fwupdate {file}            check the file and read it as the update would, nothing is changed
+//   fwupdate {file} flash      install the file and restart
+VNA_SHELL_FUNCTION(cmd_fwupdate)
+{
+  if (argc == 0) {
+    shell_printf("%s size %u crc32 %08x" VNA_SHELL_NEWLINE_STR,
+                 fw_header.version, fw_header.image_size, fwu_running_crc());
+    return;
+  }
+  if (argc > 2 || argv[0][0] == '?' || (argc == 2 && strcmp(argv[1], "flash") != 0)) {
+    usage_printf("fwupdate [{file} [flash]]" VNA_SHELL_NEWLINE_STR);
+    return;
+  }
+  fw_header_t hdr;
+  int err = fwu_begin();
+  if (err == FWU_OK)
+    err = fwu_read_header(argv[0], &hdr);
+  if (err == FWU_OK) {
+    shell_printf("file %s size %u" VNA_SHELL_NEWLINE_STR, hdr.version, hdr.image_size);
+    err = fwu_prepare(argv[0], &hdr);
+  }
+  if (err == FWU_OK) {
+    shell_printf("crc32 %08x, %u sector run(s), %s card: OK" VNA_SHELL_NEWLINE_STR,
+                 fwu_image_crc(), fwu_extent_count(), fwu_card_byte_addressing() ? "SDSC" : "SDHC/SDXC");
+    if (argc == 2) {
+      shell_printf("updating, the tinySA restarts when done" VNA_SHELL_NEWLINE_STR);
+      chThdSleepMilliseconds(100);      // let USB send the text
+      fwu_draw_screen(&hdr);
+      fwu_start();
+    }
+  } else
+    shell_printf("error: %s" VNA_SHELL_NEWLINE_STR, fwu_error_text(err));
+  fwu_end();
+}
+#endif
+
 config_t config = {
   .magic =             CONFIG_MAGIC,
   .dac_value =         1922,
@@ -1161,22 +1492,22 @@ config_t config = {
    { 10000, 100000, 200000, 500000, 30000000, 140000000, 200000000, 300000000, 330000000, 349000000 },
    { 241000000, 280000000, 300000000, 400000000, 500000000, 600000000, 700000000, 800000000, 900000000, 958000000 },
    { 10000, 100000, 200000, 500000, 30000000, 140000000, 200000000, 300000000, 330000000, 349000000 },
-//   { 241000000, 280000000, 300000000, 400000000, 500000000, 600000000, 700000000, 800000000, 900000000, 958000000 }
+   { 241000000, 280000000, 300000000, 400000000, 500000000, 600000000, 700000000, 800000000, 900000000, 958000000 }
   },
 #ifdef __ULTRA__
   .correction_value =
   {
    { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +0.4, +0.4, +0.4 },
    { 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0 },
-   { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +0.4, +0.4, +0.4 }},
-//   { 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0 } },
+   { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +0.4, +0.4, +0.4 },
+   { +5.0, +3.5, +2.5, +1.0, +0.5, -1.0, -2.0, -3.0, -3.5, -4.0 } },     // Leak path of the high output: loss above the 29dB of SWITCH_ATTENUATION
 #else
   .correction_value =
   {
    { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +3.0, +4.0, +8.1 },
    { 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0 },
-   { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +3.0, +4.0, +8.1 }},
-//   { 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0 } },
+   { +6.0, +2.8, +1.6, -0.4, 0.0, -0.4, +0.4, +3.0, +4.0, +8.1 },
+   { +5.0, +3.5, +2.5, +1.0, +0.5, -1.0, -2.0, -3.0, -3.5, -4.0 } },     // Leak path of the high output: loss above the 29dB of SWITCH_ATTENUATION
 #endif
   .setting_frequency_10mhz = 10000000,
   .cor_am = 0,// -10,
@@ -1201,9 +1532,6 @@ config_t config = {
   .high_level_output_offset =  0,    // Uncalibrated, but checking code is not yet present
   .harmonic_level_offset = 0, // 10.5, should be in correction table now
   .harmonic_lna_level_offset = 0, // 10.5, should be in correction table now
-  .shift_level_offset = 0,
-  .shift1_level_offset = 0.5,
-  .shift2_level_offset = 3,
   .shift3_level_offset = 0,
   .drive1_level_offset = 0,
   .drive2_level_offset = -1.5,
@@ -1408,11 +1736,13 @@ void set_sweep_points(uint16_t points){
 
 VNA_SHELL_FUNCTION(cmd_scan)
 {
-  freq_t start = get_sweep_frequency(ST_START);
-  freq_t stop  = get_sweep_frequency(ST_STOP);
+  freq_t start, stop;
   uint32_t old_points = sweep_points;
   uint32_t i;
   int repeat = 1;
+#ifdef __BANDS__
+  uint8_t old_multi_band = setting.multi_band;
+#endif
   if (argc == 0)
     goto do_scan;
   if (argc == 1) {
@@ -1432,12 +1762,15 @@ VNA_SHELL_FUNCTION(cmd_scan)
   }
   if (argc >= 3) {
     int points = my_atoi(argv[2]);
-    if (points <= 0 || points > POINTS_COUNT) {
+    if (points < 2 || points > POINTS_COUNT) {
       shell_printf("sweep points exceeds range "define_to_STR(POINTS_COUNT)"\r\n");
       return;
     }
     sweep_points = points;
   }
+#ifdef __BANDS__
+  setting.multi_band = false;   // scan start..stop, not the bands
+#endif
   set_frequencies(start, stop, sweep_points);
 do_scan:
   pause_sweep();
@@ -1460,60 +1793,57 @@ do_scan:
       }
     }
   }
-  sweep_points = old_points;
+  if (argc >= 2) {              // back to the frequencies of the sweep
+#ifdef __BANDS__
+    setting.multi_band = old_multi_band;
+#endif
+    sweep_points = old_points;
+    update_frequencies();
+  }
 }
 
 #ifdef TINYSA4
 VNA_SHELL_FUNCTION(cmd_hop)
 {
-  freq_t start, stop, step = 0;
   if (argc < 1 || argc > 4) {
     usage_printf("hop {start(Hz)} {stop(Hz)} {step(Hz) | points} [outmask]\r\n");
     return;
   }
-  start = my_atoui(argv[0]);
-  if (argc > 1)
-    stop = my_atoui(argv[1]);
-  else {
-    stop = start;
-    step = 1; // just to stop the loop
-  }
-
+  freq_t start = my_atoui(argv[0]), stop = start, step = 1;
+  // Output data after if set (faster data recive)
+  uint16_t mask = 3;
+  if (argc == 2)                // hop {frequency} {outmask}
+    mask = my_atoui(argv[1]);
   if (argc >= 3) {
+    stop = my_atoui(argv[1]);
     step = my_atoui(argv[2]);
-    if (step <= POINTS_COUNT && step > 0) {
-      step = (stop - start) / step;
-    }
-  } else
-    step = 1;
-  if (step == 0)
-    step = 1;
+  }
+  if (argc == 4)
+    mask = my_atoui(argv[3]);
+  if (start > stop) {
+      shell_printf("frequency range is invalid\r\n");
+      return;
+  }
+  // point i of n is at start + mul * i / div
+  freq_t mul = stop - start;
+  uint32_t n = step, div = n > 1 ? n - 1 : 1;   // a number of points, the last one at stop
+  if (step > POINTS_COUNT) {    // a step in Hz
+    n = mul / step + 1;
+    mul = step;
+    div = 1;
+  }
   int old_sweep = sweep_mode;
   if (old_sweep & SWEEP_ENABLE)
     pause_sweep();
   else
     dirty = true;
-  // Output data after if set (faster data recive)
-  uint16_t mask = 3;
-  if (argc == 4) {
-    mask = my_atoui(argv[3]);
-  }
-
-  if (argc==2) {
-    mask = stop;
-    stop = start;
-  }
-
-  if (start > stop) {
-      shell_printf("frequency range is invalid\r\n");
-      return;
-  }
   freq_t old_frequency_step = setting.frequency_step;
   setting.frequency_step = setting.rbw_x10*100;
   if (mask) {
     int old_vbwSteps = vbwSteps;
 //    vbwSteps = 1;
-    for (freq_t f = start; f <= stop; f += step) {
+    for (uint32_t i = 0; i < n; i++) {
+        freq_t f = start + mul * i / div;
         if (mask & 1) shell_printf("%U ", f);
         float v = PURE_TO_float(perform(false, 0, f, false));
         if (mask & 2) shell_printf("%f ", v);
@@ -1903,17 +2233,24 @@ VNA_SHELL_FUNCTION(cmd_recall)
   if (argc != 1 || argv[0][0] == '?')
     goto usage;
 
-  int id = my_atoi(argv[0]);
-  if (id < 0 || id >= SAVEAREA_MAX)
-    goto usage;
-  // Check for success
-  if (caldata_recall(id) == -1)
-    shell_printf("Err, default load\r\n");
+  if (get_str_index(argv[0], "defaults") == 0) {
+    reset_settings(M_LOW);      // as PRESET > LOAD DEFAULTS, but the startup preset stays
+    set_refer_output(-1);
+    menu_move_top();
+    ui_mode_normal();
+  } else {
+    int id = my_atoi(argv[0]);
+    if (id < 0 || id >= SAVEAREA_MAX)
+      goto usage;
+    // Check for success
+    if (caldata_recall(id) == -1)
+      shell_printf("Err, default load\r\n");
+  }
   update_frequencies();
   redraw_request |= REDRAW_CAL_STATUS;
   return;
  usage:
-  shell_printf("recall {id}\r\n");
+  shell_printf("recall {id}|defaults\r\n");
 }
 
 VNA_SHELL_FUNCTION(cmd_channel)
@@ -1990,10 +2327,10 @@ show_one:
     do_one = true;
     goto show_one;
   }
-#if MAX_UNIT_TYPE != 7
+#if MAX_UNIT_TYPE != 8
 #error "Unit type enum possibly changed, check cmd_trace function"
 #endif
-  static const char cmd_type_list[] = "dBm|dBmV|dBuV|RAW|V|Vpp|W";
+  static const char cmd_type_list[] = "dBm|dBmV|dBuV|RAW|V|Vpp|W|dBV";
   if (argc == 1) {
     int type = get_str_index(argv[0], cmd_type_list);
     if (type >= 0) {
@@ -2041,15 +2378,23 @@ show_one:
   static const char cmd_load_list[] = "copy|freeze|subtract|view|value";
   if (argc >= 2) {
     switch (get_str_index(argv[next_arg++], cmd_load_list)) {
-    case 0:
-      store_trace(t, my_atoi(argv[next_arg++])-1); // copy {trace}
+    case 0: {
+      int destination = my_atoi(argv[next_arg++])-1; // copy {trace}
+      if ((uint32_t)destination >= TRACES_MAX)
+        goto usage;
+      store_trace(t, destination);
       goto update;
+      }
     case 1:
       setting.stored[t]= (get_str_index(argv[next_arg++], "off|on") == 1); // freeze {off|on}
       goto update;
-    case 2:
-      subtract_trace(t,my_atoi(argv[next_arg++])-1);
+    case 2: {
+      int source = my_atoi(argv[next_arg++])-1;
+      if ((uint32_t)source >= TRACES_MAX)
+        goto usage;
+      subtract_trace(t, source);
       goto update;
+      }
     case 3:
       if (get_str_index(argv[next_arg++], "off|on") == 1)
         { TRACE_ENABLE(1<<t); }
@@ -2058,8 +2403,10 @@ show_one:
       goto update;
     case 4:
       {
+      if (argc != 3)
+        goto usage;
       int i = my_atoi(argv[next_arg++]);
-      if (i>= sweep_points)
+      if ((uint32_t)i >= sweep_points)
         goto usage;
       float v = my_atof(argv[next_arg]);
       measured[t][i] = v;
@@ -2138,8 +2485,12 @@ VNA_SHELL_FUNCTION(cmd_marker)
       //      M_NORMAL=0,M_REFERENCE=1, M_DELTA=2, M_NOISE=4, M_STORED=8, M_AVER=16, M_TRACKING=32, M_DELETE=64  // Tracking must be last.
     case 3:
       tr=0;
-      if (argc == 3 && argv[2][0] >= '1' && argv[2][0] <= '9') {
+      if (argc != 3)
+        goto usage;
+      if (argv[2][0] >= '1' && argv[2][0] <= '9') {
         tr = my_atoui(argv[2])-1;
+        if ((uint32_t)tr >= MARKERS_MAX)
+          goto usage;
         markers[t].mtype |= M_DELTA;
         markers[t].ref= tr;
       } else if (get_str_index(argv[2],cmd_marker_on_off) == 0) {
@@ -2153,10 +2504,11 @@ VNA_SHELL_FUNCTION(cmd_marker)
       marker_mask = M_TRACKING;
       goto set_mask;
     case 6:
-      tr=0;
-      if (argc == 3 && argv[2][0] >= '1' && argv[2][0] <= '9') {
-        tr = my_atoui(argv[2])-1;
-      }
+      if (argc != 3 || argv[2][0] < '1' || argv[2][0] > '9')
+        goto usage;
+      tr = my_atoui(argv[2])-1;
+      if ((uint32_t)tr >= TRACES_MAX)
+        goto usage;
       markers[t].trace= tr;
       return;
     case 7:
@@ -2285,14 +2637,14 @@ typedef struct version_t {
   const char *hw_text;
 } version_t;
 
-#define MAX_VERSION_TEXT    5
-const version_t hw_version_text[MAX_VERSION_TEXT] =
+const version_t hw_version_text[] =
 {
  { 165, 179,    "V0.4.5.1",     1,      0, " ZS405"},
  { 180, 195,    "V0.4.5.1.1",   2,      0, " ZS405"},
  { 250, 350,    "V0.4.6",       3,      1, "+ ZS406"},
  { 2200, 2299,  "V0.5.4",       103,    1, "+ ZS407"},
 };
+#define MAX_VERSION_TEXT    (sizeof(hw_version_text) / sizeof(hw_version_text[0]))
 
 uint16_t hwid = 0;
 uint16_t hw_if = 0;
@@ -2307,7 +2659,7 @@ const char *get_hw_version_text(void)
     chThdSleepMilliseconds(1);
     v = adc1_single_read(0);
   }
-  for (int i=0; i<MAX_VERSION_TEXT;i++) {
+  for (size_t i=0; i<MAX_VERSION_TEXT;i++) {
     if (hw_version_text[i].min_adc <= v && v <= hw_version_text[i].max_adc) {
       hwid = hw_version_text[i].hwid;
       hw_if = hw_version_text[i].hw_if;
@@ -2384,7 +2736,7 @@ VNA_SHELL_FUNCTION(cmd_color)
     return;
   }
   i = my_atoi(argv[0]);
-  if (i >= MAX_PALETTE)
+  if (i < 0 || i >= MAX_PALETTE)
     return;
   color = RGBHEX(my_atoui(argv[1]));
   config.lcd_palette[i] = color;
@@ -2451,6 +2803,9 @@ VNA_SHELL_FUNCTION(cmd_usart)
 }
 #endif
 #include "sa_cmd.c"
+#ifdef __PULSE_CAL__
+#include "pulse_cal.c"
+#endif
 
 //=============================================================================
 VNA_SHELL_FUNCTION(cmd_help);
@@ -2463,14 +2818,10 @@ typedef struct {
 } VNAShellCommand;
 #pragma pack(pop)
 
-// Some commands can executed only in sweep thread, not in main cycle
-#define CMD_WAIT_MUTEX  1
-#define CMD_RUN_IN_LOAD 2
-#define CMD_RUN_IN_UI   4
 static const VNAShellCommand commands[] =
 {
-    {"version"     , cmd_version     , 0},
-    {"reset"       , cmd_reset       , 0},
+    {"version"     , cmd_version     , CMD_DISK_OK},
+    {"reset"       , cmd_reset       , CMD_DISK_OK},
     {"freq"        , cmd_freq        , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
 #ifdef __USE_RTC__
     {"time"        , cmd_time        , CMD_RUN_IN_LOAD},
@@ -2494,13 +2845,13 @@ static const VNAShellCommand commands[] =
 #ifdef TINYSA4
     {"hop"         , cmd_hop         , CMD_WAIT_MUTEX},
 #endif
-    {"scanraw"     , cmd_scanraw     , CMD_WAIT_MUTEX},
+    {"scanraw"     , cmd_scanraw     , CMD_WAIT_MUTEX | CMD_BINARY},
     {"abort"       , cmd_abort       , 0},
     {"zero"        , cmd_zero        , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},   // Will set the scanraw measured value offset (128 or 174)
     {"sweep"       , cmd_sweep       , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
     {"test"        , cmd_test        , 0},
-    {"touchcal"    , cmd_touchcal    , CMD_WAIT_MUTEX},
-    {"touchtest"   , cmd_touchtest   , CMD_WAIT_MUTEX},
+    {"touchcal"    , cmd_touchcal    , CMD_WAIT_MUTEX | CMD_UI_ON},
+    {"touchtest"   , cmd_touchtest   , CMD_WAIT_MUTEX | CMD_UI_ON},
     {"pause"       , cmd_pause       , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
 #ifdef TINYSA4
     {"restart"     , cmd_restart     , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
@@ -2517,6 +2868,7 @@ static const VNAShellCommand commands[] =
     {"trigger"     , cmd_trigger     , CMD_RUN_IN_LOAD},
     {"marker"      , cmd_marker      , CMD_RUN_IN_LOAD},
     {"channel"     , cmd_channel     , CMD_WAIT_MUTEX },
+    {"measure"     , cmd_measure     , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
 #ifdef __DRAW_LINE__
     {"line"        , cmd_line        , CMD_RUN_IN_LOAD},
 #endif
@@ -2524,19 +2876,22 @@ static const VNAShellCommand commands[] =
     {"usart"       , cmd_usart       , CMD_WAIT_MUTEX},
     {"usart_cfg"   , cmd_usart_cfg   , CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
 #endif
-    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX | CMD_RUN_IN_UI},
+    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX | CMD_RUN_IN_UI | CMD_BINARY},
 #ifdef __REMOTE_DESKTOP__
-    {"refresh"     , cmd_refresh     , 0},
-    {"touch"       , cmd_touch       , 0},
-    {"release"     , cmd_release     , 0},
+    {"refresh"     , cmd_refresh     , CMD_DISK_OK},
+    {"touch"       , cmd_touch       , CMD_DISK_OK},
+    {"release"     , cmd_release     , CMD_DISK_OK},
+#endif
+#ifdef __UI_OFF__
+    {"ui"          , cmd_ui          , CMD_WAIT_MUTEX},     // draws: runs in the sweep thread
 #endif
     {"vbat"        , cmd_vbat        , CMD_WAIT_MUTEX},     // Uses same adc as touch!!!!!
 #ifdef ENABLE_VBAT_OFFSET_COMMAND
     {"vbat_offset" , cmd_vbat_offset , CMD_RUN_IN_LOAD},
 #endif
-    {"help"        , cmd_help        , 0},
+    {"help"        , cmd_help        , CMD_DISK_OK},
 #ifdef ENABLE_INFO_COMMAND
-    {"info"        , cmd_info        , 0},
+    {"info"        , cmd_info        , CMD_DISK_OK},
 #endif
 #ifdef ENABLE_COLOR_COMMAND
     {"color"       , cmd_color       , CMD_RUN_IN_LOAD},
@@ -2575,19 +2930,29 @@ static const VNAShellCommand commands[] =
     { "ext_gain", cmd_ext_gain, CMD_RUN_IN_LOAD},
     { "output", cmd_output,    CMD_RUN_IN_LOAD },
     { "deviceid", cmd_deviceid,    CMD_RUN_IN_LOAD },
+#ifdef __UI_OFF__
+    { "selftest", cmd_selftest,    CMD_WAIT_MUTEX | CMD_UI_ON },    // ui on: in the sweep thread
+#else
     { "selftest", cmd_selftest,    0 },
+#endif
     { "correction", cmd_correction,   CMD_RUN_IN_LOAD },
     { "calc", cmd_calc, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD},
-    { "menu", cmd_menu, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
+    { "menu", cmd_menu, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD | CMD_UI_ON },
     { "text", cmd_text, CMD_RUN_IN_LOAD},
     { "remark", cmd_remark, CMD_RUN_IN_LOAD },
 #ifdef ENABLE_SD_CARD_CMD
     { "sd_list",   cmd_sd_list,   CMD_WAIT_MUTEX },
-    { "sd_read",   cmd_sd_read,   CMD_WAIT_MUTEX },
+    { "sd_read",   cmd_sd_read,   CMD_WAIT_MUTEX | CMD_BINARY },
     { "sd_delete", cmd_sd_delete, CMD_WAIT_MUTEX },
 #endif
+#ifdef __USE_USB_MSC__
+    { "usbdisk",   cmd_usbdisk,   CMD_DISK_OK },
+#endif
+#ifdef __SD_FIRMWARE_UPDATE__
+    { "fwupdate",  cmd_fwupdate,  CMD_WAIT_MUTEX },
+#endif
 #ifdef ENABLE_THREADS_COMMAND
-    {"threads"     , cmd_threads     , 0},
+    {"threads"     , cmd_threads     , CMD_DISK_OK},
 #endif
 #ifdef __SINGLE_LETTER__
    { "y", cmd_y,    CMD_WAIT_MUTEX },
@@ -2697,6 +3062,7 @@ void shell_update_speed(void){
 }
 
 void shell_reset_console(void){
+  osalSysLock();                           // I-class calls below, must run locked
   // Reset I/O queue over USB (for USB need also connect/disconnect)
   if (usb_IsActive()){
     if (config._mode & _MODE_SERIAL)
@@ -2709,7 +3075,8 @@ void shell_reset_console(void){
 //  iqResetI(&SD1.iqueue);
   qResetI(&SD1.oqueue);
   qResetI(&SD1.iqueue);
-
+  osalOsRescheduleS();
+  osalSysUnlock();
 }
 
 
@@ -2729,6 +3096,13 @@ static void shell_init_connection(void) {
  */
   shell_update_speed();
 
+#ifdef __USE_USB_MSC__
+/*
+ * Start the USB mass storage thread before the host can configure the device
+ */
+  msc_init();
+#endif
+
 /*
  * Activates the USB driver and then the USB bus pull-up on D+.
  * Note, a delay is inserted in order to not have to disconnect the cable
@@ -2743,6 +3117,7 @@ static void shell_init_connection(void) {
  *  Set I/O stream (SDU1 or SD1) for shell
  */
   PREPARE_STREAM;
+  shell_reset_console();
 }
 
 #else
@@ -2759,10 +3134,21 @@ static bool shell_check_connect(void){
 // Init shell I/O connection over USB
 static void shell_init_connection(void){
 /*
+ * Init shell thread object (need for switch threads)
+ */
+  osalThreadQueueObjectInit(&shell_thread);
+/*
  * Initializes and start serial-over-USB CDC driver SDU1, connected to USBD1
  */
   sduObjectInit(&SDU1);
   sduStart(&SDU1, &serusbcfg);
+
+#ifdef __USE_USB_MSC__
+/*
+ * Start the USB mass storage thread before the host can configure the device
+ */
+  msc_init();
+#endif
 
 /*
  * Activates the USB driver and then the USB bus pull-up on D+.
@@ -2872,12 +3258,48 @@ static void VNAShell_executeLine(char *line)
 {
   // Execute line
   const VNAShellCommand *scp = VNAShell_parceLine(line);
+#ifdef __UI_OFF__
+  // The UI came back without "ui on" (touch, jog, a command that needs the user): tell the PC
+  // here, in this thread before the reply, so it never splits other console output. Not in
+  // front of binary data, that would shift it: then before the next text reply.
+  if (ui_on_notice && !(scp && (scp->flags & CMD_BINARY))) {
+    ui_on_notice = false;
+    shell_printf("ui on" VNA_SHELL_NEWLINE_STR);
+  }
+#endif
   if (scp) {
     uint16_t cmd_flag = scp->flags;
-    // Skip wait mutex if process UI
-    if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode&SWEEP_UI_MODE)) cmd_flag&=~CMD_WAIT_MUTEX;
+#ifdef __USE_USB_MSC__
+    // In USB DISK mode SPI1 and spi_buffer belong to the mass storage, only run commands that do not use them.
+    // shell_direct_cmd tells usb_disk_mode() to wait for a command already running in this thread.
+    chSysLock();
+    bool refuse = msc_disk_mode && !(cmd_flag & CMD_DISK_OK);
+#ifdef __SD_FIRMWARE_UPDATE__
+    bool fw_update = fwu_active;        // firmware update owns SPI1 and the SD card, refuse all commands
+    refuse |= fw_update;
+#endif
+    if (!refuse && !(cmd_flag & CMD_WAIT_MUTEX))
+      shell_direct_cmd = true;
+    chSysUnlock();
+    if (refuse) {
+#ifdef __SD_FIRMWARE_UPDATE__
+      if (fw_update)
+        shell_printf("firmware update active" VNA_SHELL_NEWLINE_STR VNA_SHELL_PROMPT_STR);
+      else
+#endif
+      shell_printf("usb disk mode active" VNA_SHELL_NEWLINE_STR VNA_SHELL_PROMPT_STR);
+      return;
+    }
+#endif
+    // The sweep thread stays in an open keypad until it closes: answer at once instead of a 20 s timeout.
+    // A CMD_RUN_IN_UI command (capture) runs there in shell_run_pending().
+    if ((cmd_flag & (CMD_WAIT_MUTEX | CMD_RUN_IN_UI)) == CMD_WAIT_MUTEX && keypad_open) {
+      shell_printf("keypad active" VNA_SHELL_NEWLINE_STR VNA_SHELL_PROMPT_STR);
+      return;
+    }
     if (cmd_flag & CMD_WAIT_MUTEX) {
       chSysLock();
+      shell_function_flags = cmd_flag;
       shell_function = scp->sc_function;
       operation_requested|=OP_CONSOLE;      // this will abort current sweep to give priority to the new request
       chSysUnlock();
@@ -2886,7 +3308,12 @@ static void VNAShell_executeLine(char *line)
         int timeout_count = 0;
         msg_t result;
         do {
-          result = osalThreadEnqueueTimeoutS(&shell_thread, MS2ST(5000));  // 5 second timeout
+          chSysLock();                          // S-class call, must run locked
+          if (shell_function)
+            result = osalThreadEnqueueTimeoutS(&shell_thread, MS2ST(5000));  // 5 second timeout
+          else
+            result = MSG_OK;
+          chSysUnlock();
           if (result == MSG_TIMEOUT) {
             timeout_count++;
             if (timeout_count > 3) {
@@ -2903,13 +3330,22 @@ static void VNAShell_executeLine(char *line)
       operation_requested = false; // otherwise commands  will be aborted
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
       shell_printf(VNA_SHELL_PROMPT_STR);
+#ifdef __USE_USB_MSC__
+      if (dirty && !msc_disk_mode) {
+#else
       if (dirty) {
-        operation_requested = true;   // ensure output is updated
+#endif
+        chSysLock();
+        operation_requested |= OP_CONSOLE;  // ensure output is updated: stop the sweep, not a lever event
+        chSysUnlock();
         if (MODE_OUTPUT(setting.mode))
           draw_menu();    // update screen if in output mode and dirty
         else
           redraw_request |= REDRAW_CAL_STATUS | REDRAW_AREA | REDRAW_FREQUENCY;
       }
+#ifdef __USE_USB_MSC__
+      shell_direct_cmd = false;     // after draw_menu(), which uses SPI1
+#endif
     }
     return;
   }
@@ -3036,8 +3472,18 @@ void set_audio_mode(uint16_t new_mode)
 {
   if (new_mode == audio_mode)
     return;
-  if (new_mode == A_PWM) {
+#ifdef __EXT_TRIGGER__
+  if (audio_mode == A_INPUT)
+    extChannelDisable(&EXTD1, 4);                     // no trigger interrupts from the audio signal
+#endif
+  if (new_mode != A_DAC) {
     DAC->CR&= ~DAC_CR_EN1; // Disable DAC CH1
+#ifdef __EXT_TRIGGER__
+    if (new_mode == A_INPUT) {                        // trigger input, low when nothing is connected
+      palSetPadMode(GPIOA, 4, PAL_MODE_INPUT_PULLDOWN);
+      extChannelEnable(&EXTD1, 4);                    // a rising edge sets ext_trigger_seen
+    } else
+#endif
     pwm_init();
   } else {
     palSetPadMode(GPIOA, 4, PAL_MODE_INPUT);        // Back to DAC mode
@@ -3194,11 +3640,12 @@ int main(void)
    */
   dac_init();
   adc_init();
+#ifdef __EXT_TRIGGER__
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // CPU cycle counter: trigger pulse times, time per sweep point
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+#endif
   PULSE
   DAC->CR|= DAC_CR_EN1 | DAC_CR_EN2; // Use DAC: CH1 and CH2
-  #ifdef  __LCD_BRIGHTNESS__
-    lcd_setBrightness(DEFAULT_BRIGHTNESS);
-  #endif
   DAC->DHR12R1 = 0;                  // Setup DAC: CH1 value
 
   /*
@@ -3209,6 +3656,11 @@ int main(void)
 #endif
   ili9341_init();
   PULSE
+  #ifdef  __LCD_BRIGHTNESS__
+    // Backlight on only now the screen is cleared: a panel in reset or before its init
+    // shows white (the ZS405 panel, ZS406/ZS407 stay black)
+    lcd_setBrightness(DEFAULT_BRIGHTNESS);
+  #endif
 
 #ifdef TINYSA4
   ili9341_set_foreground(LCD_FG_COLOR);

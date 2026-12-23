@@ -3,11 +3,12 @@
 # NOTE: Can be overridden externally.
 #
 
-#Build target
-ifeq ($(TARGET),)
-  TARGET = F072
-else
-  TARGET = F303
+# Build target.
+TARGET ?= F072
+ifneq ($(TARGET),F072)
+  ifneq ($(TARGET),F303)
+    $(error Unsupported TARGET '$(TARGET)'; expected F072 or F303)
+  endif
 endif
 
 # Compiler options here.
@@ -70,8 +71,21 @@ endif
 # or     va.b-nnn-gxxxxxxx
 # or     ...
 
+VERSION_FILE = version.txt
+GIT_VERSION = $(strip $(shell git describe --tags --long --always --dirty 2>/dev/null))
+
+ifeq ($(GIT_VERSION),)
+  GIT_VERSION = unknown
+endif
+
+FILE_VERSION = $(strip $(shell cat $(VERSION_FILE) 2>/dev/null))
+
+ifneq ($(FILE_VERSION),$(GIT_VERSION))
+  $(shell printf '%s\n' '$(GIT_VERSION)' > $(VERSION_FILE))
+endif
+
 ifeq ($(VERSION),)
-  VERSION="$(PROJECT)_$(shell git describe --tags --long)"
+  VERSION="$(PROJECT)_$(GIT_VERSION)"
 endif
 
 ##############################################################################
@@ -165,6 +179,8 @@ CSRC = $(STARTUPSRC) \
        FatFs/ff.c \
        FatFs/ffunicode.c \
        usbcfg.c \
+       usb_msc.c \
+       fw_update.c \
        NANOVNA_STM32_F303/adc.c \
        main.c plot.c ui.c ili9341.c tlv320aic3204.c si5351.c numfont20x22.c Font5x7.c Font10x14.c flash.c si4468.c  Font7x13b.c rtc.c
 else
@@ -295,6 +311,8 @@ ULIBS = -lm
 RULESPATH = $(CHIBIOS)/os/common/startup/ARMCMx/compilers/GCC
 include $(RULESPATH)/rules.mk
 #include $(CHIBIOS)/memory.mk
+
+$(OBJS): $(VERSION_FILE)
 
 
 ifeq ($(TARGET),F303)

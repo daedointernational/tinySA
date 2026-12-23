@@ -84,18 +84,28 @@ VNA_SHELL_FUNCTION(cmd_mode)
 
 VNA_SHELL_FUNCTION(cmd_modulation )
 {
-#ifdef TINYSA4
-  static const char cmd_mod[] = "off|am|fm|freq|depth|deviation";
+#ifdef __BURST__
+  static const char cmd_mod[] = "off|am|fm|freq|depth|deviation|burst|period|ontime|count|trigger|ctcss";
+#define MOD_CTCSS 11
+#elif defined(TINYSA4)
+  static const char cmd_mod[] = "off|am|fm|freq|depth|deviation|ctcss";
+#define MOD_CTCSS 6
 #else
   static const char cmd_mod[] = "off|am|nfm|wfm|extern|freq";
 #endif
   if (argc < 1) {
   usage:
+#ifdef __BURST__
+    usage_printf("modulation %s [value]\r\n", cmd_mod);
+#else
     usage_printf("modulation %s 100..6000\r\n", cmd_mod);
+#endif
     return;
   }
-#ifdef TINYSA4
-  static const int cmd_mod_val[] = { MO_NONE, MO_AM, MO_WFM, -1, -1, -1};
+#ifdef __BURST__
+  static const int cmd_mod_val[] = { MO_NONE, MO_AM, MO_WFM, -1, -1, -1, MO_BURST, -1, -1, -1, -1, -1};
+#elif defined(TINYSA4)
+  static const int cmd_mod_val[] = { MO_NONE, MO_AM, MO_WFM, -1, -1, -1, -1};
 #else
   static const int cmd_mod_val[] = { MO_NONE, MO_AM, MO_NFM, MO_WFM, MO_EXTERNAL, -1};
 #endif
@@ -104,6 +114,25 @@ VNA_SHELL_FUNCTION(cmd_modulation )
      goto usage;
   if (cmd_mod_val[m] >=0)
     set_modulation(cmd_mod_val[m]);
+#ifdef __BURST__
+  else if (m == 10)
+    burst_trigger();
+#endif
+#ifdef TINYSA4
+  else if (m == MOD_CTCSS) {                    // the 1 kHz tone added to FM below 255 Hz, as the CTCSS + 1 kHz button
+    if (argc == 1)
+      shell_printf("%s\r\n", config.wfm_1khz_harmonic ? "on" : "off");
+    else {
+      int v = get_str_index(argv[1], "off|on");
+      if (v < 0)
+        goto usage;
+      config.wfm_1khz_harmonic = (v ? 100 : 0);
+      dirty = true;                             // the modulation table is rebuilt
+      if (MODE_OUTPUT(setting.mode) && !msc_disk_mode)
+        draw_menu();                            // the button shows the state
+    }
+  }
+#endif
   else {
     if (argc != 2)
       goto usage;
@@ -113,8 +142,16 @@ VNA_SHELL_FUNCTION(cmd_modulation )
     case 3: set_modulation_frequency(a); break;
     case 4: set_depth(a); break;
     case 5: set_deviation(a); break;
-
+#ifdef __BURST__
+    case 7: set_burst_period(my_atof(argv[1])); break;     // seconds, m/u suffix allowed
+    case 8: set_burst_on_time(my_atof(argv[1])); break;
+    case 9: set_burst_count(a); break;
+#endif
     }
+#ifdef __BURST__
+    if (m >= 7 && MODE_OUTPUT(setting.mode) && !msc_disk_mode)
+      draw_menu();                                          // burst settings do not set dirty: update the MOD button
+#endif
 #else
     set_modulation_frequency(a);
 #endif
@@ -154,6 +191,29 @@ VNA_SHELL_FUNCTION(cmd_calc )
   } else
 #endif
   set_average(t, m);
+}
+
+VNA_SHELL_FUNCTION(cmd_measure)
+{
+  // The modes of the MEASURE menu in M_xxx order, the values are the ones its keypads ask for
+  static const char cmd_meas[] = "off|harmonic|oip3|phase_noise|snr|3db_width|occupied_width|am|fm|thd|channel_power|"
+#ifdef __NOISE_FIGURE__
+                                 "nf_tinysa|nf_store|nf_validate|nf_amp|"
+#endif
+                                 "linear";
+  static const uint8_t meas_values[] = {0, 1, 2, 2, 2, 0, 1, 2, 3, 0, 2,
+#ifdef __NOISE_FIGURE__
+                                        1, 0, 0, 1,
+#endif
+                                        0};
+  int m = argc && !MODE_OUTPUT(setting.mode) ? get_str_index(argv[0], cmd_meas) : -1;   // only in the spectrum analyzer, as the menu
+  if (m < 0 || argc - 1 < meas_values[m]) {
+    usage_printf("measure %s [value]..\r\n", cmd_meas);
+    return;
+  }
+  if (m == sizeof(meas_values) - 1)
+    m = M_LINEARITY;
+  ui_measure(m, argc - 1, argv + 1);
 }
 
 int generic_option_cmd( const char *cmd, const char *cmd_list, int argc, char *argv)
@@ -383,9 +443,25 @@ VNA_SHELL_FUNCTION(cmd_level)
   set_level(f);
 }
 
+#ifdef __UI_OFF__
+// The actual RBW and sweep time of changed settings. While paused the cal status calculates
+// them, but with the UI off it does not draw.
+static void update_actual_values(void)
+{
+  if (dirty) {
+    update_rbw();
+    calculate_step_delay();
+    setting.actual_sweep_time_us = calc_min_sweep_time_us();
+  }
+}
+#endif
+
 VNA_SHELL_FUNCTION(cmd_sweeptime)
 {
   if (argc != 1  || argv[0][0] == '?') {
+#ifdef __UI_OFF__
+    update_actual_values();
+#endif
     usage_printf("sweeptime 0.003..60\r\n%5.3Fs\r\n",((float)setting.actual_sweep_time_us)/ONE_SECOND_TIME);
     return;
   }
@@ -398,7 +474,7 @@ VNA_SHELL_FUNCTION(cmd_sweeptime)
 VNA_SHELL_FUNCTION(cmd_ext_gain)
 {
   if (argc != 1 || argv[0][0] == '?') {
-    usage_printf("ext_gain -100.0..+100.0\r\n");
+    usage_printf("ext_gain -100.0..+100.0\r\n%.1f\r\n", setting.external_gain);
     return;
   }
   float o = my_atof(argv[0]);
@@ -426,7 +502,7 @@ VNA_SHELL_FUNCTION(cmd_leveloffset)
 {
   //                                     0    1      2
 #ifdef TINYSA4
-  static const char cmd_mode_list[] = "low|switch|receive_switch|out_switch|lna|harmonic|shift|shift1|shift2|shift3|shift4|drive1|drive2|drive3|direct|direct_lna|ultra|ultra_lna|harmonic_lna|adf|direct_output|low_output";
+  static const char cmd_mode_list[] = "low|switch|receive_switch|out_switch|lna|harmonic|shift3|shift4|drive1|drive2|drive3|direct|direct_lna|ultra|ultra_lna|harmonic_lna|adf|direct_output|low_output";
 #else
   static const char cmd_mode_list[] = "low|high|switch|receive_switch";
 #endif
@@ -449,9 +525,6 @@ VNA_SHELL_FUNCTION(cmd_leveloffset)
     shell_printf(p, "lna",          config.lna_level_offset);
     shell_printf(p, "harmonic",     config.harmonic_level_offset);
     shell_printf(p, "harmonic_lna", config.harmonic_lna_level_offset);
-    shell_printf(p, "shift",        config.shift_level_offset);
-    shell_printf(p, "shift1",       config.shift1_level_offset);
-    shell_printf(p, "shift2",       config.shift2_level_offset);
     shell_printf(p, "shift3",       config.shift3_level_offset);
     shell_printf(p, "shift4",       config.shift4_level_offset);
     shell_printf(p, "drive1",       config.drive1_level_offset);
@@ -463,6 +536,10 @@ VNA_SHELL_FUNCTION(cmd_leveloffset)
     shell_printf(p, "ultra_lna",    config.ultra_lna_level_offset);
     shell_printf(p, "adf",          config.adf_level_offset);
     shell_printf(p, "direct_output",config.direct_level_output_offset);
+    shell_printf("bpf_curve");                      // IF filter level at IF1 - 1 MHz .. IF1 + 1 MHz in 0.1 dB steps
+    for (int k = 0; k < BPF_CURVE_POINTS; k++)
+      shell_printf(" %d", config.bpf_curve[BPF_CURVE_BYTE(k)]);
+    shell_printf(bpf_curve_valid() ? "\r\n" : " not calibrated\r\n");
 #endif
     return;
   }
@@ -488,22 +565,19 @@ VNA_SHELL_FUNCTION(cmd_leveloffset)
       case 3: config.out_switch_offset = v; break;
       case 4: config.lna_level_offset = v; break;
       case 5: config.harmonic_level_offset = v; break;
-      case 6: config.shift_level_offset = v; break;
-      case 7: config.shift1_level_offset = v; break;
-      case 8: config.shift2_level_offset = v; break;
-      case 9: config.shift3_level_offset = v; break;
-      case 10: config.shift4_level_offset = v; break;
-      case 11: config.drive1_level_offset = v; break;
-      case 12: config.drive2_level_offset = v; break;
-      case 13: config.drive3_level_offset = v; break;
-      case 14: config.direct_level_offset = v; break;
-      case 15: config.direct_lna_level_offset = v; break;
-      case 16: config.ultra_level_offset = v; break;
-      case 17: config.ultra_lna_level_offset = v; break;
-      case 18: config.harmonic_lna_level_offset = v; break;
-      case 19: config.adf_level_offset = v; break;
-      case 20: config.direct_level_output_offset = v; break;
-      case 21: config.low_level_output_offset = v; break;
+      case 6: config.shift3_level_offset = v; break;
+      case 7: config.shift4_level_offset = v; break;
+      case 8: config.drive1_level_offset = v; break;
+      case 9: config.drive2_level_offset = v; break;
+      case 10: config.drive3_level_offset = v; break;
+      case 11: config.direct_level_offset = v; break;
+      case 12: config.direct_lna_level_offset = v; break;
+      case 13: config.ultra_level_offset = v; break;
+      case 14: config.ultra_lna_level_offset = v; break;
+      case 15: config.harmonic_lna_level_offset = v; break;
+      case 16: config.adf_level_offset = v; break;
+      case 17: config.direct_level_output_offset = v; break;
+      case 18: config.low_level_output_offset = v; break;
 #endif
       default: goto usage;
     }
@@ -535,7 +609,7 @@ VNA_SHELL_FUNCTION(cmd_deviceid)
   } else if (argc == 1) {
     if (argv[0][0] == '?')
       goto usage;
-    float v = my_atoui(argv[0]);
+    uint32_t v = my_atoui(argv[0]);
     config.deviceid = v;
   } else {
   usage:
@@ -575,6 +649,9 @@ VNA_SHELL_FUNCTION(cmd_rbw)
 {
   if (argc != 1 || argv[0][0] == '?') {
   usage:
+#ifdef __UI_OFF__
+    update_actual_values();
+#endif
 #ifdef TINYSA4
 	usage_printf("rbw 0.2..850|auto\r\n%.1FHz\r\n", actual_rbw_x10*100.0);
 #else
@@ -610,9 +687,9 @@ VNA_SHELL_FUNCTION(cmd_if)
 #ifdef TINYSA4
   if (hw_if)
     t = "1067M..1073M";
-  usage_printf("usage: if {%s}\r\n%QHz\r\n", t, setting.frequency_IF);
+  usage_printf("if {%s}\r\n%QHz\r\n", t, setting.frequency_IF);
 #else
-    usage_printf("usage: if {433M..435M}\r\n%QHz\r\n", setting.frequency_IF);
+    usage_printf("if {433M..435M}\r\n%QHz\r\n", setting.frequency_IF);
 #endif
     return;
   }
@@ -675,9 +752,17 @@ VNA_SHELL_FUNCTION(cmd_if1)
     return;
   } else {
     freq_t a = (freq_t)my_atoui(argv[0]);
-    if (a!= 0 &&( a < (DEFAULT_IF - (freq_t)80000000) || a>(DEFAULT_IF + (freq_t)80000000)))
+    freq_t f = DEFAULT_IF;
+#ifdef TINYSA4
+    if (hw_if)
+      f = DEFAULT_IF_PLUS;                  // the 1070 MHz IF of the hw_if units
+#endif
+    if (a!= 0 &&( a < (f - (freq_t)80000000) || a>(f + (freq_t)80000000)))
       goto usage;
     config.frequency_IF1 = a;
+#ifdef TINYSA4
+    bpf_curve_clear();                      // the filter curve is relative to the calibrated IF1
+#endif
     config_save();
   }
 }
@@ -695,6 +780,12 @@ VNA_SHELL_FUNCTION(cmd_actual_freq)
 
 VNA_SHELL_FUNCTION(cmd_freq_correction)
 {
+#ifdef __PULSE_CAL__
+  if (argc >= 1 && get_str_index(argv[0], "pulse") == 0) {   // freq_corr pulse {period} [seconds]: measure only
+    pulse_cal_console(argc, argv);
+    return;
+  }
+#endif
   if (argc != 1 || argv[0][0] == '?') {
     shell_printf("%d ppb\r\n", (int)(((int64_t)config.setting_frequency_30mhz - (int64_t)3000000000ULL)/3));
     return;
@@ -717,6 +808,9 @@ VNA_SHELL_FUNCTION(cmd_line)
       float l = my_atof(argv[0]);
       setting.draw_line = true;
       set_trigger_level(to_dBm(l));
+#ifdef __EXT_TRIGGER__
+      if (setting.trigger != T_EXTERNAL)  // the line does not conflict with the external trigger
+#endif
       set_trigger(T_AUTO);
       redraw_request |= REDRAW_AREA;
     }
@@ -752,15 +846,23 @@ VNA_SHELL_FUNCTION(cmd_trigger)
     goto usage;
   if (( '0' <= argv[0][0] && argv[0][0] <= '9') || argv[0][0] == '-') {
     float t = my_atof(argv[0]);
-    if (setting.trigger == T_AUTO )
+    if (!IS_LEVEL_TRIGGER(setting.trigger))
       set_trigger(T_NORMAL);
     set_trigger_level(to_dBm(t));
     goto update;
   }
+#ifdef __EXT_TRIGGER__
+  static const char cmd_trigger_list[] = "auto|normal|single|external";
+#else
   static const char cmd_trigger_list[] = "auto|normal|single";
+#endif
   if (argc == 1) {
     int type = get_str_index(argv[0], cmd_trigger_list);
     if (type >= 0) {
+#ifdef __EXT_TRIGGER__
+      if (type == 3)                      // the list index of external is T_DONE in the enum
+        type = T_EXTERNAL;
+#endif
       set_trigger(type);
       goto update;
     }
@@ -971,7 +1073,12 @@ VNA_SHELL_FUNCTION(cmd_s)
     shell_printf("s=%d\r\n", points);
     return;
   }
-  points = my_atoi(argv[0]);
+  long_t requested_points = my_atoi(argv[0]);
+  if (requested_points < 2 || requested_points > INT32_MAX) {
+    shell_printf("sweep point count is invalid\r\n");
+    return;
+  }
+  points = (int)requested_points;
 }
 
 
@@ -1214,14 +1321,15 @@ VNA_SHELL_FUNCTION(cmd_f)
 
 VNA_SHELL_FUNCTION(cmd_correction)
 {
-  (void)argc;
 #ifdef TINYSA4
   static const char cmd[] = "low|lna|ultra|ultra_lna|direct|direct_lna|harm|harm_lna|out|out_direct|out_adf|out_ultra|off|on";
   static const char range[] = "0-19";
 #else
-  static const char cmd[] = "low|high|out";
+  static const char cmd[] = "low|high|out|out_high";
   static const char range[] = "0-9";
 #endif
+  if (argc < 1)
+    goto usage;
   int m = get_str_index(argv[0], cmd);
   if (argc == 1 && m >=0) {
 #ifdef TINYSA4
@@ -1243,6 +1351,8 @@ VNA_SHELL_FUNCTION(cmd_correction)
     }
     return;
   }
+  if (m < 0 || m >= CORRECTION_SIZE)
+    goto usage;
   if (argc == 2 && (get_str_index(argv[1],"reset") == 0)) {
     for (int i=0; i<CORRECTION_POINTS; i++) {
       config.correction_value[m][i] = 0.0;
@@ -1251,11 +1361,11 @@ VNA_SHELL_FUNCTION(cmd_correction)
     shell_printf("correction table %s reset\r\n", argv[0]);
     return;
   }
-  if (argc != 4) {
-    usage_printf("correction %s %s frequency(Hz) value(dB)\r\n", cmd, range);
-    return;
-  }
+  if (argc != 4)
+    goto usage;
   int i = my_atoi(argv[1]);
+  if ((uint32_t)i >= CORRECTION_POINTS)
+    goto usage;
   freq_t f = my_atoui(argv[2]);
   float v = my_atof(argv[3]);
   config.correction_frequency[m][i] = f;
@@ -1263,6 +1373,9 @@ VNA_SHELL_FUNCTION(cmd_correction)
   dirty = true;       // recalculate intermediate table
   redraw_request|=REDRAW_AREA;                  // to ensure the change in level will be visible
   shell_printf("updated %d to %D %.1f\r\n", i, config.correction_frequency[m][i], config.correction_value[m][i]);
+  return;
+usage:
+  usage_printf("correction %s %s frequency(Hz) value(dB)\r\n", cmd, range);
 }
 
 VNA_SHELL_FUNCTION(cmd_abort)
@@ -1299,7 +1412,12 @@ VNA_SHELL_FUNCTION(cmd_scanraw)
       return;
   }
   if (argc > 2) {
-    points = my_atoi(argv[2]);
+    long_t requested_points = my_atoi(argv[2]);
+    if (requested_points <= 0 || (uint64_t)requested_points > UINT32_MAX) {
+      shell_printf("scan point count is invalid\r\n");
+      return;
+    }
+    points = (uint32_t)requested_points;
   }
 
   if (argc > 3) {
@@ -1312,14 +1430,24 @@ VNA_SHELL_FUNCTION(cmd_scanraw)
   freq_t old_step = setting.frequency_step;
   float f_step = (stop-start)/ points;
   setting.frequency_step = (freq_t)f_step;
+  // perform() recalculates for a new frequency step itself. Zero span measures a series of RSSI
+  // samples at one frequency, which needs a full setup, also for the sweep after it.
+  bool zero_span = setting.frequency_step == 0;
+  if (zero_span && points == 1) {   // one point as in a sweep: one measurement, auto RBW as in zero span
+    setting.frequency_step = setting.rbw_x10 ? setting.rbw_x10*50 : 300000;
+    zero_span = false;
+  }
 again:
   operation_requested = false;
-  dirty = true;
+  if (zero_span)
+    dirty = true;
 //  adc_stop_analog_watchdog();
   int oldpos = 0;
-  ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(OFFSETX, CHART_BOTTOM+1, WIDTH, 1);
-  ili9341_set_background(LCD_SWEEP_LINE_COLOR);
+  if (!UI_OFF) {                                // ui off: no progress bar
+    ili9341_set_background(LCD_BG_COLOR);
+    ili9341_fill(OFFSETX, CHART_BOTTOM+1, WIDTH, 1);
+    ili9341_set_background(LCD_SWEEP_LINE_COLOR);
+  }
 #define BUFFER_SIZE  64
   uint8_t buf[BUFFER_SIZE];
   int idx = 0;
@@ -1336,7 +1464,7 @@ again:
       idx = 0;
     }
     int pos = i * (WIDTH+1) / points;
-    if (pos - oldpos > 8) {
+    if (pos - oldpos > 8 && !UI_OFF) {
       ili9341_fill(OFFSETX + oldpos, CHART_BOTTOM+1, pos - oldpos, 1);     // update sweep progress bar
       oldpos = pos;
     }
@@ -1346,10 +1474,13 @@ again:
 //  adc_start_analog_watchdog();
   if ((unbuffered & 2) && !operation_requested)
      goto again;
-  ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(OFFSETX, CHART_BOTTOM+1, WIDTH, 1);
+  if (!UI_OFF) {
+    ili9341_set_background(LCD_BG_COLOR);
+    ili9341_fill(OFFSETX, CHART_BOTTOM+1, WIDTH, 1);
+  }
   setting.frequency_step = old_step;
-  dirty = true;
+  if (zero_span)
+    dirty = true;
   redraw_request = 0; // disable screen update in this mode
 }
 

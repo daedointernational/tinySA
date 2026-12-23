@@ -70,10 +70,10 @@
 #define __USE_DISPLAY_DMA_RX__
 #endif
 
-// Define SD SPI speed on work
-#define SD_SPI_SPEED        SPI_BR_DIV2
-// Define SD SPI speed on initialization (100-400kHz need)
-#define SD_INIT_SPI_SPEED   SPI_BR_DIV256
+// SD_SPI_SPEED and SD_INIT_SPI_SPEED are in spi.h, the SD firmware update uses them too
+#if defined(__SD_FIRMWARE_UPDATE__) && (LCD_SPI_SPEED != SD_SPI_SPEED)
+#error "fw_update.c draws its progress bar at the SD card speed, LCD_SPI_SPEED must equal SD_SPI_SPEED"
+#endif
 
 // Disable DMA rx on disabled DMA tx
 #ifdef __USE_DISPLAY_DMA__
@@ -504,6 +504,12 @@ void lcd_setBrightness(uint16_t b){
 }
 #endif
 
+#ifdef __LCD_BRIGHTNESS__
+#define LCD_WAKE_UP_MS  120   // after sleep out the panel supplies settle, the backlight comes on after the init
+#else
+#define LCD_WAKE_UP_MS  2     // backlight not controlled: a longer wait only shows the uninitialised panel longer
+#endif
+
 void ili9341_init(void)
 {
   LCD_DC_DATA;
@@ -513,8 +519,8 @@ void ili9341_init(void)
   const uint8_t *p;
   for (p = LCD_INIT; *p; ) {
     send_command(p[0], p[1], &p[2]);
+    chThdSleepMilliseconds(p[0] == ILI9341_SLEEP_OUT ? LCD_WAKE_UP_MS : 2);
     p += 2 + p[1];
-    chThdSleepMilliseconds(2);
   }
 #ifdef TINYSA4
   if ((hwid % 100) >= 2) {
@@ -734,10 +740,10 @@ void ili9341_read_memory(int x, int y, int w, int h, uint16_t *out)
 
 #ifdef LCD_DRIVER_ST7796S
 // ST7796S send data in RGB565 format, not need parse it
-// Copy ST7796S screen data to buffer
-void ili9341_read_memory(int x, int y, int w, int h, uint16_t *out)
+// Read a screen area as one stream: ili9341_read_memory_start(), ili9341_read_memory_next() for every
+// part, ili9341_read_memory_end(). With DMA a part is read while the caller processes the previous one.
+void ili9341_read_memory_start(int x, int y, int w, int h)
 {
-  uint16_t len = w * h;
   ili9341_setWindow(ILI9341_MEMORY_READ, x, y, w, h);
   // Skip data from rx buffer
   spi_DropRx();
@@ -747,17 +753,38 @@ void ili9341_read_memory(int x, int y, int w, int h, uint16_t *out)
 #endif
   // require 8bit dummy clock
   spi_RxByte();
-  // receive pixel data to buffer
+}
+
+// Wait for the previous part, then read len pixels to out
+void ili9341_read_memory_next(uint16_t *out, int len)
+{
 #ifndef __USE_DISPLAY_DMA_RX__
   spi_RxBuffer((uint8_t *)out, len * 2);
 #else
-  spi_DMARxBuffer((uint8_t *)out, len * 2, true);
+  dmaChannelWaitCompletionRxTx();
+  spi_DMARxBuffer((uint8_t *)out, len * 2, false);
+#endif
+}
+
+// Wait for the last part
+void ili9341_read_memory_end(void)
+{
+#ifdef __USE_DISPLAY_DMA_RX__
+  dmaChannelWaitCompletionRxTx();
 #endif
   // restore speed if need
 #ifdef LCD_SPI_RX_SPEED
   SPI_BR_SET(LCD_SPI, LCD_SPI_SPEED);
 #endif
   LCD_CS_HIGH;
+}
+
+// Copy ST7796S screen data to buffer
+void ili9341_read_memory(int x, int y, int w, int h, uint16_t *out)
+{
+  ili9341_read_memory_start(x, y, w, h);
+  ili9341_read_memory_next(out, w * h);
+  ili9341_read_memory_end();
 }
 #endif
 
@@ -1226,6 +1253,10 @@ bool SD_Inserted(void){
   return !(palReadPort(GPIOB)&(1<<GPIOB_SD_CD));
 }
 
+bool SD_BlockAddressing(void){
+  return (CardType & CT_BLOCK) != 0;
+}
+
 static void SD_Select_SPI(void) {
   set_SPI_mode(SPI_MODE_SD_CARD);
   SD_CS_LOW;                 // Select SD Card
@@ -1356,8 +1387,8 @@ static uint8_t SD_WaitNotBusy(uint32_t wait_time) {
 
 // Receive data block from SD
 static bool SD_RxDataBlock(uint8_t *buff, uint16_t len, uint8_t token) {
-  // loop until receive read response token or timeout ~50ms
-  if (!SD_WaitDataToken(token, MS2ST(50))) {
+  // loop until receive read response token or timeout 200ms (SDHC/SDXC read access time can be up to 100ms)
+  if (!SD_WaitDataToken(token, MS2ST(200))) {
     DEBUG_PRINT(" rx SD_WaitDataToken err\r\n");
     return FALSE;
   }
@@ -1426,8 +1457,10 @@ error_tx:
 static uint8_t SD_SendCmd(uint8_t cmd, uint32_t arg) {
   uint8_t buf[6];
   volatile uint8_t r1;
-  // wait SD ready after last Tx (recommended timeout is 250ms (500ms for SDXC) set 250ms
-  if ((r1 = SD_WaitNotBusy(MS2ST(500))) != 0xFF) {
+  // wait SD ready after last Tx (recommended timeout is 250ms (500ms for SDXC) set 250ms)
+  // Not for STOP_TRANSMISSION: during a multiple block read the card is sending data, not busy,
+  // and the data can contain no 0xFF at all (then CMD12 would never be sent)
+  if (cmd != CMD12 && (r1 = SD_WaitNotBusy(MS2ST(500))) != 0xFF) {
     DEBUG_PRINT(" SD_WaitNotBusy CMD%d err, %02x\r\n", cmd-0x40, (uint32_t)r1);
     return 0xFF;
   }
@@ -1449,11 +1482,11 @@ static uint8_t SD_SendCmd(uint8_t cmd, uint32_t arg) {
   buf[5] = crc;
 #endif
   spi_TxBuffer(buf, 6);
-// Skip a stuff byte when STOP_TRANSMISSION
-//if (cmd == CMD12) SPI_RxByte();
   // Receive response register r1
    // 8th bit R1 always zero, check it
   spi_DropRx();
+  // Skip a stuff byte when STOP_TRANSMISSION
+  if (cmd == CMD12) spi_RxByte();
   int cnt = 100;
   while(((r1=spi_RxByte())&0x80) && --cnt) {
     if (cmd != CMD24 && cmd != CMD17 ) DEBUG_PRINT(" r1=0x%x", (uint32_t)r1);
@@ -1611,6 +1644,7 @@ DSTATUS disk_status(BYTE pdrv) {
 DRESULT disk_read(BYTE pdrv, BYTE* buff, DWORD sector, UINT count) {
   // No disk or wrong block count
   if (pdrv != 0 || (Stat & STA_NOINIT)) return RES_NOTRDY;
+  if (count == 0) return RES_PARERR;
   // convert to byte address
   if (!(CardType & CT_BLOCK)) sector *= SD_SECTOR_SIZE;
 
@@ -1621,8 +1655,6 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, DWORD sector, UINT count) {
 
   SD_Select_SPI();
   uint8_t cmd = count == 1 ? CMD17 : CMD18;
-    // convert to byte address
-  if (!(CardType & CT_BLOCK)) sector*= SD_SECTOR_SIZE;
   // Read single / multiple block
   if (SD_SendCmd(cmd, sector) == 0) {
     do {
@@ -1657,6 +1689,7 @@ DRESULT disk_read(BYTE pdrv, BYTE* buff, DWORD sector, UINT count) {
 DRESULT disk_write(BYTE pdrv, const BYTE* buff, DWORD sector, UINT count) {
   // No disk or wrong count
   if (pdrv != 0 || (Stat & STA_NOINIT)) return RES_NOTRDY;
+  if (count == 0) return RES_PARERR;
   // Write protection
   if (Stat & STA_PROTECT) return RES_WRPRT;
   #if DEBUG == 1
@@ -1734,12 +1767,13 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void* buff) {
     // This command is used by only f_mkfs function and it attempts to align data area on the erase block boundary.
     // It is required when FF_USE_MKFS == 1.
     case GET_BLOCK_SIZE:
-   	 *(uint16_t*) buff = ;//SD_SECTOR_SIZE;
+      *(DWORD*) buff = 1;
       res = RES_OK;
     break;
+#endif
     // Retrieves number of available sectors, the largest allowable LBA + 1, on the drive into the LBA_t variable pointed by buff.
     // This command is used by f_mkfs and f_fdisk function to determine the size of volume/partition to be created.
-    // It is required when FF_USE_MKFS == 1.
+    // Also used by the USB mass storage READ CAPACITY command.
     case GET_SECTOR_COUNT:
     {
       // SEND_CSD
@@ -1747,19 +1781,18 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void* buff) {
       if ((SD_SendCmd(CMD9, 0) == 0) && SD_RxDataBlock(csd, 16, SD_TOKEN_START_BLOCK)) {
         uint32_t n, csize;
         if ((csd[0] >> 6) == 1)  {  // SDC V2
-          csize = ((uint32_t)csd[7]<<16)|((uint32_t)csd[8]<< 8)|((uint32_t)csd[9]<< 0);
+          csize = ((uint32_t)(csd[7]&0x3F)<<16)|((uint32_t)csd[8]<< 8)|((uint32_t)csd[9]<< 0);
           n = 10;
         }
-        else {                      // MMC or SDC V1
+        else {                      // MMC or SDC V1: (C_SIZE+1) << (READ_BL_LEN + C_SIZE_MULT + 2) bytes
           csize = ((uint32_t)csd[8]>>6)|((uint32_t)csd[7]<<2)|((uint32_t)(csd[6]&0x03)<<10);
-          n = ((csd[5]&0x0F)|((csd[10]&0x80)>>7)|((csd[9]&0x03)<<1)) + 2 - 9;
+          n = (csd[5]&0x0F) + (((csd[10]&0x80)>>7)|((csd[9]&0x03)<<1)) + 2 - 9;
         }
         *(uint32_t*)buff = (csize+1)<<n;
         res = RES_OK;
       }
     }
     break;
-#endif
   }
   SD_Unselect_SPI();
   DEBUG_PRINT("disk_ioctl(%d) = %d,\r\n", cmd, res);
