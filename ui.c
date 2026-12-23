@@ -1703,7 +1703,7 @@ static const menuitem_t  menu_band_select[];
 #endif
 static const menuitem_t  menu_average[];
 static const menuitem_t  menu_reffer[];
-static const menuitem_t  menu_display_radio[];
+static const menuitem_t  menu_radio[];
 static const menuitem_t  menu_sweep_points[];
 static const menuitem_t  menu_sweep_points_form[];
 static const menuitem_t  menu_modulation[];
@@ -5787,18 +5787,17 @@ static const menuitem_t menu_traces[] =
   { MT_NONE,   0, NULL, menu_back} // next-> menu_back
 };
 
-static const menuitem_t menu_display_radio[] = {
+static const menuitem_t menu_radio[] = {
     {MT_ADV_CALLBACK, RADIO_PRESET_24W, "W - 2.4", menu_radio_preset_acb},
     {MT_ADV_CALLBACK, RADIO_PRESET_868X, "X - 868", menu_radio_preset_acb},
     {MT_ADV_CALLBACK, RADIO_PRESET_900N, "N - 900", menu_radio_preset_acb},
     {MT_ADV_CALLBACK, RADIO_PRESET_915B, "B - 915", menu_radio_preset_acb},
-    {MT_ADV_CALLBACK, RADIO_PRESET_920JP, "JP - 920", menu_radio_preset_acb},
+    {MT_ADV_CALLBACK, RADIO_PRESET_920JP, "J - 920", menu_radio_preset_acb},
     {MT_NONE, 0, NULL, menu_back}};
 
 static const menuitem_t menu_display[] = {
   { MT_ADV_CALLBACK,0,             "PAUSE\nSWEEP",    menu_pause_acb},
   { MT_ADV_CALLBACK,1,             MT_CUSTOM_LABEL,   menu_waterfall_acb},
-  { MT_SUBMENU,     0,             "RADIO",           menu_display_radio},
 #ifdef __LEVEL_METER__
   { MT_ADV_CALLBACK,1,             "BIG\nNUMBER",     menu_level_meter_acb},
 #endif
@@ -5964,6 +5963,7 @@ const menuitem_t menu_mode[] = {
 #endif
 
 static const menuitem_t menu_top[] = {
+  { MT_SUBMENU,  0, "RADIO",        menu_radio},
   { MT_ADV_CALLBACK,0,             "PAUSE",    menu_pause_acb},
   { MT_SUBMENU,  0, "PRESET",       menu_load_preset},
   { MT_SUBMENU,  0, "FREQUENCY",    menu_stimulus},
@@ -5989,7 +5989,7 @@ static void menu_item_modify_attribute(                     // To modify menu bu
     const menuitem_t *menu, int item, ui_button_t *button)
 {
   if (menu == menu_display) {
-    if (item == 5)
+    if (item == 4)
       button->icon = setting.sweep_time_us != 0 ? BUTTON_ICON_CHECK_MANUAL : BUTTON_ICON_CHECK_AUTO;
 //  } else if (menu == menu_sweep_speed) {
 //    if (item == 3)
@@ -6831,6 +6831,14 @@ redraw_cal_status:
     return;
   }
   redraw_request |= REDRAW_BATTERY;    // the fill erased it, while paused no completed sweep redraws it
+#ifdef __HIDE_SIDE_PANEL__
+  if (dirty) {                         // Still needed: the RBW and sweep time are calculated here
+    update_rbw();
+    calculate_step_delay();
+    setting.actual_sweep_time_us = calc_min_sweep_time_us();
+  }
+  return;
+#endif
 
     //  if (current_menu_is_form() && !in_selftest)
 //    return;
@@ -8134,6 +8142,17 @@ ui_mode_menu(void)
   redraw_request|=REDRAW_BATTERY|REDRAW_CAL_STATUS;
 }
 
+// Open the menu from the normal screen: the radio selection, BACK gives the main menu
+static void
+ui_open_menu(void)
+{
+  if (setting.mode == M_LOW) {
+    menu_current_level = 1;
+    menu_stack[1] = menu_radio;
+  }
+  ui_mode_menu();
+}
+
 static void
 ui_mode_keypad(int _keypad_mode)
 {
@@ -8307,7 +8326,7 @@ ui_process_normal_lever(void)
     else
 #endif
     if (status & EVT_BUTTON_SINGLE_CLICK) {
-      ui_mode_menu();
+      ui_open_menu();
     } else {
       switch (uistat.lever_mode) {
       case LM_MARKER:
@@ -8928,6 +8947,9 @@ static void sd_icon_save(void) {
 
 static bool
 made_screenshot(int touch_x, int touch_y) {
+#ifdef __HIDE_SIDE_PANEL__
+  return FALSE;                         // No icon to touch
+#endif
   if (touch_y < SD_CARD_START || touch_y > SD_CARD_START + 20 || touch_x > OFFSETX)
     return FALSE;
   ili9341_set_background(LCD_BG_COLOR);
@@ -9085,7 +9107,7 @@ void ui_process_touch(void)
       // switch menu mode after release
       touch_wait_release();
       selection = -1; // hide keyboard mode selection
-      ui_mode_menu();
+      ui_open_menu();
       break;
     case UI_MENU:
       menu_apply_touch(touch_x, touch_y);

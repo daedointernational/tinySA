@@ -1576,7 +1576,7 @@ config_t config = {
   .cor_am = 0,
   .cor_wfm = 0,
   .cor_nfm = 0,
-  .ultra = false,
+  .ultra = true,
   .input_is_calibrated = false,
   .output_is_calibrated = false,
 #ifndef __NEW_SWITCHES__
@@ -3855,6 +3855,10 @@ int main(void)
   }
   set_refer_output(-1);
   //  ui_mode_menu();       // Show menu when autostarting mode
+#ifdef TINYSA4
+  if (setting.mode == M_LOW)
+    apply_digi_24_preset(); // Start with the W - 2.4 radio, this also enables the LNA
+#endif
 
   /*
    * Set LCD display brightness (use DAC2 for control)

@@ -41,84 +41,97 @@ static int plot_render_width(void);
 static const struct digi_profile *active_digi_profile(void);
 static void channel_overlay_reset_hold(void);
 static void channel_overlay_update_hold(void);
-static void clear_channel_overlay_waterfall(int channel);
 static int channel_overlay_signal_level(int y);
 static uint16_t channel_overlay_power_color_level(int level);
 static uint16_t channel_overlay_power_color(int y);
+static void cell_draw_channel_overlay(int x0, int y0, int w, int h);
 static void draw_channel_overlay(void);
 
 #define CHANNEL_HEADER_HEIGHT 16
+#define CHANNEL_TOUCH_HEIGHT 24  // easier to hit than the header itself
 #define CHANNEL_SCALE_GUTTER 34
 #define CHANNEL_OVERLAY_HOLD_TIME S2ST(5)
-#define CHANNEL_OVERLAY_VISIBLE_COUNT 16
 
+// Channels are user selectable on the 2.4 GHz radios only. The sub-GHz radios hop over all
+// their frequencies, so the overlay lists the frequencies and has nothing to select.
 typedef struct digi_profile {
   const char *label;
-  freq_t sweep_start_hz;
-  freq_t sweep_stop_hz;
   int channel_count;
   freq_t channel_base_hz;
   freq_t channel_step_hz;
-  freq_t channel_width_hz;
+  const uint32_t *channel_hz;  // channel frequencies if not evenly spaced, else NULL
+  bool selectable;
+  // As few points as the RBW allows (RBW > point step), the screen is updated after every sweep
+  uint16_t points;
+  uint16_t rbw_x10;  // RBW in kHz * 10
+  // Selectable channels
   int use_hex_labels;
   int first_channel_number;
+  // Frequency list
+  uint8_t label_every;     // label every n-th frequency, if there is room for it
+  uint8_t label_decimals;  // 1 or 2, in MHz
 } digi_profile_t;
+
+// XBee SX 868 (Digi 90001538): channels 9 and 24 do not exist, 27 to 29 are off the 200 kHz grid
+static const uint32_t digi_868_channel_hz[] = {
+    863150000, 863350000, 863550000, 863750000, 863950000, 864150000, 864350000,
+    864550000, 864750000, 865150000, 865350000, 865550000, 865750000, 865950000,
+    866150000, 866350000, 866550000, 866750000, 866950000, 867150000, 867350000,
+    867550000, 867750000, 868150000, 868350000, 868850000, 869050000, 869850000,
+};
 
 static const digi_profile_t digi_profiles[] = {
     {
         .label = "W - 2.4",
-        .sweep_start_hz = 2400000000ULL,
-        .sweep_stop_hz = 2483500000ULL,
         .channel_count = 16,
         .channel_base_hz = 2405000000ULL,
         .channel_step_hz = 5000000ULL,
-        .channel_width_hz = 2000000ULL,
+        .points = 225,
+        .rbw_x10 = 6000,
+        .selectable = true,
         .use_hex_labels = 1,
         .first_channel_number = 0,
     },
     {
         .label = "X - 868",
-        .sweep_start_hz = 863000000ULL,
-        .sweep_stop_hz = 870000000ULL,
-        .channel_count = 30,
-        .channel_base_hz = 863150000ULL,
+        .channel_count = ARRAY_COUNT(digi_868_channel_hz),
         .channel_step_hz = 200000ULL,
-        .channel_width_hz = 300000ULL,
-        .use_hex_labels = 0,
-        .first_channel_number = 0,
+        .channel_hz = digi_868_channel_hz,
+        .points = 225,
+        .rbw_x10 = 1000,
+        .label_every = 1,
+        .label_decimals = 2,
     },
+    // XBee XR 900 (Digi 90002474, AF command): US/Canada, Australia and Japan
     {
         .label = "N - 900",
-        .sweep_start_hz = 902000000ULL,
-        .sweep_stop_hz = 928000000ULL,
         .channel_count = 101,
         .channel_base_hz = 902500000ULL,
         .channel_step_hz = 250000ULL,
-        .channel_width_hz = 250000ULL,
-        .use_hex_labels = 0,
-        .first_channel_number = 0,
+        .points = 150,
+        .rbw_x10 = 3000,
+        .label_every = 10,
+        .label_decimals = 1,
     },
     {
         .label = "B - 915",
-        .sweep_start_hz = 915000000ULL,
-        .sweep_stop_hz = 928000000ULL,
         .channel_count = 49,
         .channel_base_hz = 915500000ULL,
         .channel_step_hz = 250000ULL,
-        .channel_width_hz = 250000ULL,
-        .use_hex_labels = 0,
-        .first_channel_number = 0,
+        .points = 150,
+        .rbw_x10 = 3000,
+        .label_every = 6,
+        .label_decimals = 1,
     },
     {
-        .label = "JP - 920",
-        .sweep_start_hz = 920000000ULL,
-        .sweep_stop_hz = 929000000ULL,
-        .channel_count = 39,
+        .label = "J - 920",
+        .channel_count = 38,
         .channel_base_hz = 920600000ULL,
         .channel_step_hz = 200000ULL,
-        .channel_width_hz = 300000ULL,
-        .use_hex_labels = 0,
-        .first_channel_number = 0,
+        .points = 150,
+        .rbw_x10 = 3000,
+        .label_every = 5,
+        .label_decimals = 1,
     },
 };
 
@@ -137,6 +150,11 @@ static const digi_profile_t *digi_get_profile(int profile) {
 static const digi_profile_t *active_digi_profile(void) {
   const digi_profile_t *profile = digi_get_profile(digi_profile_index);
   return profile ? profile : &digi_profiles[0];
+}
+
+static freq_t digi_get_channel_hz(const digi_profile_t *p, int channel) {
+  if (p->channel_hz) return p->channel_hz[channel];
+  return p->channel_base_hz + (freq_t)channel * p->channel_step_hz;
 }
 
 static void digi_get_channel_label(const digi_profile_t *p, int index, char *out,
@@ -160,9 +178,16 @@ bool is_digi_profile_active(int profile) {
 }
 
 void set_digi_channels_overlay(bool enabled) {
-  if (!enabled && selected_overlay_channel >= 0)
-    clear_channel_overlay_waterfall(selected_overlay_channel);
   digi_channels_overlay = enabled;
+#ifdef TINYSA4
+  if (setting.mode == M_LOW) {  // LNA, sweep speed and RBW of the radio only while it is selected
+    const digi_profile_t *p = digi_get_profile(digi_profile_index);
+    set_extra_lna(enabled);
+    set_step_delay(enabled ? SD_FAST : SD_NORMAL);
+    set_sweep_points(enabled && p ? p->points : POINTS_COUNT);
+    set_RBW(enabled && p ? p->rbw_x10 : 0);
+  }
+#endif
   channel_overlay_hold_valid = false;
   if (!enabled) selected_overlay_channel = -1;
   request_to_redraw_grid();
@@ -179,8 +204,10 @@ static void apply_digi_preset(int profile) {
   if (!p) return;
 
   digi_profile_index = (uint8_t)profile;
-  set_sweep_frequency(ST_START, p->sweep_start_hz);
-  set_sweep_frequency(ST_STOP, p->sweep_stop_hz);
+  // Sweep the channels of the radio only, with half a channel around the first and last frequency
+  set_sweep_frequency(ST_START, digi_get_channel_hz(p, 0) - p->channel_step_hz / 2);
+  set_sweep_frequency(ST_STOP,
+                      digi_get_channel_hz(p, p->channel_count - 1) + p->channel_step_hz / 2);
   setting.waterfall = W_BIG;
 #ifdef __LEVEL_METER__
   setting.level_meter = false;
@@ -266,6 +293,11 @@ static freq_t channel_overlay_hold_start = 0;
 static freq_t channel_overlay_hold_stop = 0;
 static uint16_t channel_overlay_hold_bottom = 0;
 static uint16_t channel_overlay_hold_points = 0;
+// Scrolling the waterfall takes longer than a sweep of a radio: only do it twice a second, the
+// new line has the highest level of all sweeps since the last one
+#define CHANNEL_WATERFALL_TIME MS2ST(500)
+static uint8_t channel_waterfall_y[POINTS_COUNT];
+static systime_t channel_waterfall_time = 0;
 
 uint16_t marker_color(int m_i)
 {
@@ -1336,6 +1368,7 @@ static void channel_overlay_reset_hold(void) {
     channel_overlay_hold_stamp[i] = 0;
   }
 
+  memset(channel_waterfall_y, 255, sizeof channel_waterfall_y);
   channel_overlay_hold_valid = true;
   channel_overlay_hold_points = sweep_points;
   channel_overlay_hold_bottom = graph_bottom;
@@ -1500,11 +1533,9 @@ static void draw_cell(int m, int n) {
   int i;
   int t;
   uint16_t c;
-  int plot_width = plot_render_width();
   // Clip cell by area
   if (w > area_width - x0) w = area_width - x0;
   if (h > area_height - y0) h = area_height - y0;
-  if (w > plot_width - x0) w = plot_width - x0;
   if (w <= 0 || h <= 0) return;
   //  PULSE;
   cell_buffer = ili9341_get_cell_buffer();
@@ -1665,6 +1696,7 @@ static void draw_cell(int m, int n) {
 #ifdef __SELFTEST__
   cell_draw_test_info(x0, y0);
 #endif
+  cell_draw_channel_overlay(x0, y0, w, h);
   //  PULSE;
 #if 0
 // Draw reference position (<10 system ticks for all screen calls)
@@ -1769,7 +1801,7 @@ draw_all(bool flush)
                         // draw_frequencies
   if (redraw_request & REDRAW_FREQUENCY) draw_frequencies();
   if (redraw_request & REDRAW_BATTERY) draw_battery_status();
-  draw_channel_overlay();
+  if (redraw_request & (REDRAW_AREA | REDRAW_FREQUENCY)) draw_channel_overlay();
   redraw_request = 0;
 }
 
@@ -2364,11 +2396,9 @@ static int plot_render_width(void) {
   return channel_overlay_enabled() ? channel_overlay_width() : WIDTH;
 }
 
+// Number of selectable channels, 0 for a frequency list
 static int channel_overlay_visible_count(const digi_profile_t *profile) {
-  if (!profile || profile->channel_count <= 0) return 0;
-  if (profile->channel_count < CHANNEL_OVERLAY_VISIBLE_COUNT)
-    return profile->channel_count;
-  return CHANNEL_OVERLAY_VISIBLE_COUNT;
+  return profile && profile->selectable ? profile->channel_count : 0;
 }
 
 static int channel_overlay_freq_to_x(freq_t freq, freq_t start, freq_t stop,
@@ -2380,65 +2410,25 @@ static int channel_overlay_freq_to_x(freq_t freq, freq_t start, freq_t stop,
   return (int)((((uint64_t)(freq - start) * plot_width) + (span / 2)) / span);
 }
 
-static bool channel_overlay_channel_pixels(const digi_profile_t *profile, int channel,
-                                           int plot_width, int *x0, int *x1,
-                                           int *center_x) {
-  int visible_count = channel_overlay_visible_count(profile);
+// The channels touch each other: channel n is between edge n and edge n + 1, half way to the
+// channels next to it. Returns -1 or plot_width for an edge left or right of the sweep.
+static int channel_overlay_edge_x(const digi_profile_t *profile, int edge, int plot_width) {
+  freq_t start = get_sweep_frequency(ST_START);
+  freq_t stop = get_sweep_frequency(ST_STOP);
+  freq_t freq =
+      profile->channel_base_hz + edge * profile->channel_step_hz - profile->channel_step_hz / 2;
 
-  if (!profile || plot_width <= 0 || channel < 0 || channel >= visible_count)
-    return false;
-
-  freq_t sweep_start = get_sweep_frequency(ST_START);
-  freq_t sweep_stop = get_sweep_frequency(ST_STOP);
-  freq_t channel_width =
-      profile->channel_width_hz ? profile->channel_width_hz : profile->channel_step_hz;
-  if (sweep_stop <= sweep_start || channel_width == 0) return false;
-
-  freq_t center = profile->channel_base_hz + (freq_t)channel * profile->channel_step_hz;
-  freq_t lower_half = channel_width / 2;
-  freq_t upper_half = channel_width - lower_half;
-  freq_t left_freq = center > lower_half ? center - lower_half : 0;
-  freq_t right_freq = center + upper_half;
-
-  if (right_freq <= sweep_start || left_freq >= sweep_stop) return false;
-
-  int left = channel_overlay_freq_to_x(left_freq, sweep_start, sweep_stop, plot_width);
-  int right = channel_overlay_freq_to_x(right_freq, sweep_start, sweep_stop, plot_width);
-  if (right <= left) right = left + 1;
-  if (left < 0) left = 0;
-  if (left > plot_width) left = plot_width;
-  if (right > plot_width) right = plot_width;
-
-  if (x0) *x0 = left;
-  if (x1) *x1 = right;
-  if (center_x)
-    *center_x = channel_overlay_freq_to_x(center, sweep_start, sweep_stop, plot_width);
-  return right > left;
+  if (stop <= start || freq < start) return -1;
+  if (freq > stop) return plot_width;
+  int x = channel_overlay_freq_to_x(freq, start, stop, plot_width);
+  return x < plot_width ? x : plot_width - 1;
 }
 
-static void clear_channel_overlay_waterfall(int channel) {
-  const digi_profile_t *profile = active_digi_profile();
-  int x0;
-  int x1;
-
-  if (!profile || channel < 0 || channel >= channel_overlay_visible_count(profile) ||
-      graph_bottom >= CHART_BOTTOM)
-    return;
-
-  int plot_width = channel_overlay_width();
-  if (plot_width <= 0) return;
-  if (!channel_overlay_channel_pixels(profile, channel, plot_width, &x0, &x1, NULL))
-    return;
-
-  x0 += OFFSETX;
-  x1 += OFFSETX;
-  int y0 = graph_bottom;
-  int h = CHART_BOTTOM - graph_bottom;
-
-  if (x1 <= x0 || h <= 0) return;
-
-  ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(x0, y0, x1 - x0, h);
+static int channel_overlay_edge_color(int edge) {
+  if (selected_overlay_channel >= 0 &&
+      (edge == selected_overlay_channel || edge == selected_overlay_channel + 1))
+    return LCD_BRIGHT_COLOR_GREEN;
+  return LCD_DARK_GREY;
 }
 
 bool is_channel_overlay_active(void) { return channel_overlay_enabled(); }
@@ -2446,7 +2436,7 @@ bool is_channel_overlay_active(void) { return channel_overlay_enabled(); }
 bool select_channel_overlay(int touch_x, int touch_y) {
   const digi_profile_t *profile = active_digi_profile();
   int visible_count;
-  if (!channel_overlay_enabled() || touch_y < 0 || touch_y >= CHANNEL_HEADER_HEIGHT)
+  if (!channel_overlay_enabled() || touch_y < 0 || touch_y >= CHANNEL_TOUCH_HEIGHT)
     return false;
   if (!profile) return false;
 
@@ -2460,21 +2450,17 @@ bool select_channel_overlay(int touch_x, int touch_y) {
 
   int channel = -1;
   for (int i = 0; i < visible_count; i++) {
-    int x0;
-    int x1;
-    if (!channel_overlay_channel_pixels(profile, i, plot_width, &x0, &x1, NULL)) continue;
-    if (touch_x >= x0 && touch_x < x1) {
+    if (touch_x >= channel_overlay_edge_x(profile, i, plot_width) &&
+        touch_x < channel_overlay_edge_x(profile, i + 1, plot_width)) {
       channel = i;
       break;
     }
   }
   if (channel < 0) return false;
 
-  int previous_channel = selected_overlay_channel;
   selected_overlay_channel = (selected_overlay_channel == channel) ? -1 : channel;
-  if (previous_channel != selected_overlay_channel && previous_channel >= 0)
-    clear_channel_overlay_waterfall(previous_channel);
-  redraw_request |= REDRAW_AREA | REDRAW_FREQUENCY;
+  // No new measurement, so no new waterfall line
+  redraw_request |= REDRAW_AREA | REDRAW_INBETWEEN;
   return true;
 }
 
@@ -2535,156 +2521,194 @@ static uint16_t channel_overlay_power_color(int y) {
   return channel_overlay_power_color_level(channel_overlay_signal_level(y));
 }
 
-static void draw_channel_overlay_scale(int plot_width) {
-  int right_edge = OFFSETX + (area_width < WIDTH ? area_width : WIDTH);
-  int gutter_x = OFFSETX + plot_width;
-  int gutter_width = right_edge - gutter_x;
-  int scale_width = 4;
-  int scale_x = right_edge - scale_width;
+// The overlay above the waterfall is rendered with the cells of the plot. Drawing it on the LCD
+// after the cells makes it flash.
+static void cell_fill(int x0, int y0, int x1, int y1, pixel_t c) {
+  for (int y = y0; y < y1; y++) cell_draw_hline(x0, x1, y, c);
+}
+
+// Level scale right of the plot
+static void cell_draw_channel_scale(int x0, int y0, int h, int plot_width) {
+  int left = plot_width - x0;
+  int right = (area_width < WIDTH ? area_width : WIDTH) - x0;
   float ref = get_trace_refpos();
   float scale = get_trace_scale();
-  char label[8];
 
-  if (gutter_width <= 0 || scale_x <= gutter_x) return;
-
-  ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(gutter_x, 0, gutter_width, CHART_BOTTOM);
-
-  for (int y = CHANNEL_HEADER_HEIGHT; y < graph_bottom; y++) {
-    uint16_t color = channel_overlay_power_color(y);
-    for (int i = 0; i < scale_width; i++) spi_buffer[i] = color;
-    ili9341_bulk(scale_x, y, scale_width, 1);
-  }
-
-  ili9341_set_foreground(LCD_DARK_GREY);
-  ili9341_line(gutter_x, 0, gutter_x, CHART_BOTTOM - 1);
-  ili9341_line(scale_x - 2, CHANNEL_HEADER_HEIGHT, scale_x - 2, graph_bottom - 1);
+  if (left >= CELLWIDTH) return;
+  cell_fill(left, 0, right, h, GET_PALTETTE_COLOR(LCD_BG_COLOR));
+  for (int y = 0; y < h; y++)
+    if (y + y0 >= CHANNEL_HEADER_HEIGHT)
+      cell_draw_hline(right - 4, right, y, channel_overlay_power_color(y + y0));
+  cell_draw_vline(0, h, left, GET_PALTETTE_COLOR(LCD_DARK_GREY));
+  cell_draw_vline(CHANNEL_HEADER_HEIGHT - y0, h, right - 6, GET_PALTETTE_COLOR(LCD_DARK_GREY));
 
   ili9341_set_foreground(LCD_FG_COLOR);
   for (int i = 0; i <= NGRIDY; i++) {
     int y = i * GRIDY;
     if (y >= graph_bottom) y = graph_bottom - FONT_GET_HEIGHT;
     float level = ref - i * scale;
-    plot_printf(label, sizeof label, "%4d",
+    cell_printf(left + 2, (y > 2 ? y - 2 : 0) - y0, FONT_s "%4d",
                 (int)(level < 0 ? level - 0.5f : level + 0.5f));
-    ili9341_drawstring(label, gutter_x + 2, y > 2 ? y - 2 : 0);
   }
 }
 
-static void draw_channel_overlay_grid(int plot_width) {
+// Get the frequency label of a channel in MHz and its width, returns its position centered on x
+static int channel_frequency_label(const digi_profile_t *profile, freq_t freq, int x,
+                                   int plot_width, char *label, int size, int *width) {
+  int khz = freq / 1000;
+  if (profile->label_decimals == 2)
+    plot_printf(label, size, "%d.%02d", khz / 1000, khz % 1000 / 10);
+  else
+    plot_printf(label, size, "%d.%d", khz / 1000, khz % 1000 / 100);
+  *width = 0;
+  for (const char *c = label; *c; c++) *width += FONT_GET_WIDTH(*c);
+  x -= *width / 2;
+  if (x < 0) x = 0;
+  if (x > plot_width - *width) x = plot_width - *width;
+  return x;
+}
+
+// Header of the radios without selectable channels: a tick at every radio frequency, and as
+// many of the frequencies in MHz as fit, always with the last one
+static void cell_draw_frequency_list(const digi_profile_t *profile, int x0, int plot_width) {
+  freq_t start = get_sweep_frequency(ST_START);
+  freq_t stop = get_sweep_frequency(ST_STOP);
+  int last = profile->channel_count - 1;
+  int free_x = 0;            // first position not used by a label
+  int limit_x = plot_width;  // the label of the last frequency starts here
+  char label[8];
+  int width;
+
+  if (stop <= start) return;
+  freq_t freq = digi_get_channel_hz(profile, last);
+  if (freq >= start && freq <= stop)
+    limit_x = channel_frequency_label(profile, freq,
+                                      channel_overlay_freq_to_x(freq, start, stop, plot_width),
+                                      plot_width, label, sizeof label, &width) - FONT_WIDTH;
+
+  for (int channel = 0; channel <= last; channel++) {
+    freq = digi_get_channel_hz(profile, channel);
+    if (freq < start || freq > stop) continue;
+
+    int x = channel_overlay_freq_to_x(freq, start, stop, plot_width);
+    if (x >= plot_width) x = plot_width - 1;
+    bool labeled = false;
+
+    if (channel % profile->label_every == 0 || channel == last) {
+      int label_x = channel_frequency_label(profile, freq, x, plot_width, label, sizeof label,
+                                            &width);
+      if (channel == last || (label_x >= free_x && label_x + width <= limit_x)) {
+        ili9341_set_foreground(LCD_FG_COLOR);
+        cell_printf(label_x - x0, 2, FONT_s "%s", label);
+        free_x = label_x + width + FONT_WIDTH;
+        labeled = true;
+      }
+    }
+    cell_draw_vline(labeled ? 10 : 12, CHANNEL_HEADER_HEIGHT, x - x0,
+                    GET_PALTETTE_COLOR(labeled ? LCD_FG_COLOR : LCD_LIGHT_GREY));
+  }
+}
+
+static void cell_draw_channel_box(const digi_profile_t *profile, int channel, int x0,
+                                  int plot_width) {
+  int left = channel_overlay_edge_x(profile, channel, plot_width);
+  int right = channel_overlay_edge_x(profile, channel + 1, plot_width);
+  bool selected = channel == selected_overlay_channel;
+  pixel_t c = GET_PALTETTE_COLOR(selected ? LCD_BRIGHT_COLOR_GREEN : LCD_LIGHT_GREY);
+
+  if (right < 0 || left >= plot_width || right <= left) return;  // not in the sweep
+  if (right >= plot_width) right = plot_width - 1;
+  if (left - x0 >= CELLWIDTH || right < x0) return;  // not in the cell
+
+  if (selected)
+    cell_fill(left - x0, 0, right - x0, CHANNEL_HEADER_HEIGHT, GET_PALTETTE_COLOR(LCD_DARK_GREY));
+  cell_draw_hline(left - x0, right - x0 + 1, 0, c);
+  cell_draw_hline(left - x0, right - x0 + 1, CHANNEL_HEADER_HEIGHT - 1, c);
+  cell_draw_vline(0, CHANNEL_HEADER_HEIGHT, left - x0, c);
+  cell_draw_vline(0, CHANNEL_HEADER_HEIGHT, right - x0, c);
+
+  char label[8];
+  digi_get_channel_label(profile, channel, label, sizeof label);
+  int label_width = 0;
+  for (const char *p = label; *p; p++) label_width += bFONT_GET_WIDTH(*p);
+  if (label_width > right - left - 2) return;
+  ili9341_set_foreground(selected ? LCD_BRIGHT_COLOR_GREEN : LCD_FG_COLOR);
+  cell_printf((left + right + 2 - label_width) / 2 - x0, 3, FONT_b "%s", label);
+}
+
+static void cell_draw_channel_overlay(int x0, int y0, int w, int h) {
+  if (!channel_overlay_enabled()) return;
+
   const digi_profile_t *profile = active_digi_profile();
-  int visible_count;
+  int plot_width = channel_overlay_width();
+  int visible_count = channel_overlay_visible_count(profile);
 
-  if (!profile) return;
-  visible_count = channel_overlay_visible_count(profile);
-  if (visible_count <= 0) return;
-
-  ili9341_set_foreground(LCD_DARK_GREY);
-  for (int channel = 0; channel < visible_count; channel++) {
-    int x0;
-    int x1;
-    if (!channel_overlay_channel_pixels(profile, channel, plot_width, &x0, &x1, NULL))
-      continue;
-    ili9341_line(OFFSETX + x0, CHANNEL_HEADER_HEIGHT, OFFSETX + x0, CHART_BOTTOM - 1);
-    ili9341_line(OFFSETX + x1 - 1, CHANNEL_HEADER_HEIGHT, OFFSETX + x1 - 1,
-                 CHART_BOTTOM - 1);
+  if (y0 == 0) {  // the header is in the top cells only
+    cell_fill(0, 0, w, CHANNEL_HEADER_HEIGHT, GET_PALTETTE_COLOR(LCD_BG_COLOR));
+    cell_draw_hline(0, w, CHANNEL_HEADER_HEIGHT - 1, GET_PALTETTE_COLOR(LCD_DARK_GREY));
+    if (!profile->selectable) cell_draw_frequency_list(profile, x0, plot_width);
+    for (int channel = 0; channel < visible_count; channel++)
+      cell_draw_channel_box(profile, channel, x0, plot_width);
+    if (visible_count && selected_overlay_channel >= 0)  // over the boxes next to it
+      cell_draw_channel_box(profile, selected_overlay_channel, x0, plot_width);
   }
+  if (visible_count)
+    for (int edge = 0; edge <= visible_count; edge++)
+      cell_draw_vline(CHANNEL_HEADER_HEIGHT - y0, h,
+                      channel_overlay_edge_x(profile, edge, plot_width) - x0,
+                      GET_PALTETTE_COLOR(channel_overlay_edge_color(edge)));
+  cell_draw_channel_scale(x0, y0, h, plot_width);
 }
 
-static void draw_channel_overlay_header(int plot_width) {
+// Put the channel edges in a new line of the waterfall, they scroll down with it
+static void channel_overlay_waterfall_line(pixel_t *line, int plot_width) {
+  if (!channel_overlay_enabled()) return;
+
   const digi_profile_t *profile = active_digi_profile();
-  int visible_count;
-
-  if (!profile) return;
-  visible_count = channel_overlay_visible_count(profile);
-  if (visible_count <= 0) return;
-
-  ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(OFFSETX, 0, plot_width, CHANNEL_HEADER_HEIGHT);
-  ili9341_set_foreground(LCD_DARK_GREY);
-  ili9341_line(OFFSETX, CHANNEL_HEADER_HEIGHT - 1, OFFSETX + plot_width - 1,
-               CHANNEL_HEADER_HEIGHT - 1);
-
-  for (int channel = 0; channel < visible_count; channel++) {
-    int x0;
-    int x1;
-    int center_x;
-    if (!channel_overlay_channel_pixels(profile, channel, plot_width, &x0, &x1,
-                                        &center_x))
-      continue;
-
-    x0 += OFFSETX;
-    x1 += OFFSETX;
-    center_x += OFFSETX;
-
-    int box_width = x1 - x0;
-    bool selected = channel == selected_overlay_channel;
-    char label[8];
-    digi_get_channel_label(profile, channel, label, sizeof label);
-    int label_width = (int)strlen(label) * FONT_WIDTH;
-    int label_x = center_x - label_width / 2;
-
-    if (label_x < x0 + 1) label_x = x0 + 1;
-    if (label_x + label_width > x1 - 1) label_x = x1 - 1 - label_width;
-    if (label_x < x0 + 1) label_x = x0 + 1;
-
-    ili9341_set_background(selected ? LCD_DARK_GREY : LCD_BG_COLOR);
-    ili9341_fill(x0 + 1, 1, box_width > 2 ? box_width - 2 : 1, CHANNEL_HEADER_HEIGHT - 2);
-
-    ili9341_set_foreground(selected ? LCD_BRIGHT_COLOR_GREEN : LCD_LIGHT_GREY);
-    ili9341_line(x0, 0, x1 - 1, 0);
-    ili9341_line(x0, CHANNEL_HEADER_HEIGHT - 1, x1 - 1, CHANNEL_HEADER_HEIGHT - 1);
-    ili9341_line(x0, 0, x0, CHANNEL_HEADER_HEIGHT - 1);
-    ili9341_line(x1 - 1, 0, x1 - 1, CHANNEL_HEADER_HEIGHT - 1);
-
-    ili9341_set_foreground(selected ? LCD_BRIGHT_COLOR_GREEN : LCD_FG_COLOR);
-    ili9341_drawstring(label, label_x, 4);
+  int visible_count = channel_overlay_visible_count(profile);
+  if (visible_count == 0) return;
+  for (int edge = 0; edge <= visible_count; edge++) {
+    int x = channel_overlay_edge_x(profile, edge, plot_width);
+    if (x >= 0 && x < plot_width) line[x] = GET_PALTETTE_COLOR(channel_overlay_edge_color(edge));
   }
 }
 
-static void draw_selected_channel_overlay(int plot_width) {
-  const digi_profile_t *profile = active_digi_profile();
-  int x0;
-  int x1;
-
-  if (!profile || selected_overlay_channel < 0 ||
-      selected_overlay_channel >= channel_overlay_visible_count(profile))
-    return;
-
-  if (!channel_overlay_channel_pixels(profile, selected_overlay_channel, plot_width, &x0,
-                                      &x1, NULL))
-    return;
-
-  x0 += OFFSETX;
-  x1 += OFFSETX;
-
-  if (x1 <= x0) return;
-
-  ili9341_set_foreground(LCD_BRIGHT_COLOR_GREEN);
-  ili9341_line(x0, 0, x1 - 1, 0);
-  ili9341_line(x0, 0, x0, CHART_BOTTOM - 1);
-  ili9341_line(x1 - 1, 0, x1 - 1, CHART_BOTTOM - 1);
-  ili9341_line(x0, CHART_BOTTOM - 1, x1 - 1, CHART_BOTTOM - 1);
-
-  if (x1 - x0 > 4) {
-    ili9341_line(x0 + 1, graph_bottom, x0 + 1, CHART_BOTTOM - 1);
-    ili9341_line(x1 - 2, graph_bottom, x1 - 2, CHART_BOTTOM - 1);
-  }
-}
-
+// The part of the overlay on the waterfall. Only the pixels of the channel edges are touched, so
+// no readings are lost. The row below the waterfall closes the box of the selected channel.
 static void draw_channel_overlay(void) {
   if (!channel_overlay_enabled()) return;
 
+  const digi_profile_t *profile = active_digi_profile();
   int plot_width = channel_overlay_width();
-  if (plot_width <= 0) return;
+  int visible_count = channel_overlay_visible_count(profile);
+  int gutter_x = OFFSETX + plot_width;
+  int gutter_width = (area_width < WIDTH ? area_width : WIDTH) - plot_width;
 
 #ifdef __CAPTURE_RLE8__
   capture_verify = true;  // the overlay colours are not in the capture palette
 #endif
-  draw_channel_overlay_scale(plot_width);
-  draw_channel_overlay_header(plot_width);
-  draw_channel_overlay_grid(plot_width);
-  draw_selected_channel_overlay(plot_width);
+  ili9341_set_background(LCD_BG_COLOR);
+  ili9341_fill(OFFSETX, CHART_BOTTOM, plot_width, 1);
+  if (gutter_width > 1)
+    ili9341_fill(gutter_x + 1, graph_bottom, gutter_width - 1, CHART_BOTTOM - graph_bottom);
+  ili9341_set_foreground(LCD_DARK_GREY);
+  ili9341_line(gutter_x, graph_bottom, gutter_x, CHART_BOTTOM - 1);
+  if (visible_count == 0) return;
+
+  for (int edge = 0; edge <= visible_count; edge++) {
+    int x = channel_overlay_edge_x(profile, edge, plot_width);
+    if (x < 0 || x >= plot_width) continue;
+    ili9341_set_foreground(channel_overlay_edge_color(edge));
+    ili9341_line(OFFSETX + x, graph_bottom, OFFSETX + x, CHART_BOTTOM - 1);
+  }
+  if (selected_overlay_channel >= 0) {
+    int left = channel_overlay_edge_x(profile, selected_overlay_channel, plot_width);
+    int right = channel_overlay_edge_x(profile, selected_overlay_channel + 1, plot_width);
+    if (left < 0) left = 0;
+    if (right >= plot_width) right = plot_width - 1;
+    ili9341_set_foreground(LCD_BRIGHT_COLOR_GREEN);
+    if (right > left) ili9341_line(OFFSETX + left, CHART_BOTTOM, OFFSETX + right, CHART_BOTTOM);
+  }
 }
 
 void draw_frequencies(void) {
@@ -2775,6 +2799,7 @@ void draw_frequencies(void) {
 static void draw_battery_status(void)
 {
 #ifdef  __USE_SD_CARD__
+#ifndef __HIDE_SIDE_PANEL__
 static const uint8_t sd_icon [] = {
   _BMP16(0b1111111111111000),  //
   _BMP16(0b1000000000001000),  // 1
@@ -2793,9 +2818,12 @@ static const uint8_t sd_icon [] = {
   _BMP16(0b0101010101011000),  //14
   _BMP16(0b0111111111111000)   //
   };
+#endif
   if (SD_Inserted() && SDIS_IS_ENABLED) {
+#ifndef __HIDE_SIDE_PANEL__
     ili9341_set_foreground(sd_repeat ? LCD_BRIGHT_COLOR_RED : LCD_BRIGHT_COLOR_GREEN);
     ili9341_blitBitmap(4, SD_CARD_START, 16, 16, sd_icon);
+#endif
 //  ili9341_drawstring("-SD-", x, SD_CARD_START);
   }
   else{
@@ -2810,6 +2838,13 @@ static const uint8_t sd_icon [] = {
   int16_t vbat = adc_vbat_read();
   if (vbat <= 0)
     return;
+#ifdef __HIDE_SIDE_PANEL__
+  if (vbat >= BATTERY_WARNING_LEVEL) {    // Only shown as low battery warning
+    ili9341_set_background(LCD_BG_COLOR);
+    ili9341_fill(0, BATTERY_START, OFFSETX, LCD_HEIGHT - BATTERY_START);
+    return;
+  }
+#endif
   uint8_t string_buf[24];
   // Set battery color
   ili9341_set_foreground(vbat < BATTERY_WARNING_LEVEL ? LCD_LOW_BAT_COLOR : (vbat < BATTERY_MID_LEVEL ? LCD_TRACE_1_COLOR : LCD_NORMAL_BAT_COLOR));
@@ -2941,6 +2976,31 @@ void plot_capture_colors(void)
 static void update_waterfall(void) {
   int i = CHART_BOTTOM - 1;
   int w_width = plot_render_width();
+  index_y_t *index = NULL;
+  for (int t=0;t<TRACES_MAX;t++) {                      // Find trace with active measurement
+    if (IS_TRACE_ENABLE(t) && setting.average[t] == AV_OFF) {
+      index = trace_index_y[t];
+      break;
+    }
+  }
+  if (index == NULL) {
+    for (int t=0;t<TRACES_MAX;t++) {                      // Find trace with measurement
+      if (IS_TRACE_ENABLE(t)) {
+        index = trace_index_y[t];
+        break;
+      }
+    }
+  }
+  if (index == NULL)
+    return;
+  bool overlay = channel_overlay_enabled();
+  if (overlay) {
+    for (int k = 0; k < sweep_points; k++)
+      if (index[k] < channel_waterfall_y[k]) channel_waterfall_y[k] = index[k];
+    if (chVTGetSystemTimeX() - channel_waterfall_time < CHANNEL_WATERFALL_TIME)
+      return;
+    channel_waterfall_time = chVTGetSystemTimeX();
+  }
 //  START_PROFILE;
 #ifdef TINYSA4
 #define WATERFALL_MULTI (SPI_BUFFER_SIZE / WIDTH)
@@ -2969,34 +3029,18 @@ static void update_waterfall(void) {
     send_region(&rd, (uint8_t *)&dy, sizeof(dy));
   }
 #endif
-  index_y_t *index = NULL;
-  for (int t=0;t<TRACES_MAX;t++) {                      // Find trace with active measurement
-    if (IS_TRACE_ENABLE(t) && setting.average[t] == AV_OFF) {
-      index = trace_index_y[t];
-      break;
-    }
-  }
-  if (index == NULL) {
-    for (int t=0;t<TRACES_MAX;t++) {                      // Find trace with measurement
-      if (IS_TRACE_ENABLE(t)) {
-        index = trace_index_y[t];
-        break;
-      }
-    }
-  }
-  if (index == NULL)
-    return;
   int j = 0;
   for (i=0; i< sweep_points; i++) {			// Add new topline
     uint16_t color;
+    index_y_t level_y = overlay ? channel_waterfall_y[i] : index[i];
 #ifdef _USE_WATERFALL_PALETTE
-    uint16_t y = _PALETTE_ALIGN(255 - graph_bottom + index[i]); // should be always in range 0 - graph_bottom
+    uint16_t y = _PALETTE_ALIGN(255 - graph_bottom + level_y); // should be always in range 0 - graph_bottom
 //    y = (uint8_t)i;  // for test
     if (y > 255)            // at start the index_y_t table could be empty leading to negative y
       break;
     color = waterfall_palette[y];
 #elif 1
-    uint16_t y = index[i]; // should be always in range 0 - graph_bottom
+    uint16_t y = level_y; // should be always in range 0 - graph_bottom
     uint16_t ratio = (graph_bottom - y)*4;
 //    ratio = (i*2);    // Uncomment for testing the waterfall colors
     int16_t b = 255 - ratio;
@@ -3036,6 +3080,8 @@ static void update_waterfall(void) {
       spi_buffer[j++] = color;
     }
   }
+  if (overlay) memset(channel_waterfall_y, 255, sizeof channel_waterfall_y);
+  channel_overlay_waterfall_line(spi_buffer, w_width);
   ili9341_bulk(OFFSETX, graph_bottom, w_width, 1);
 //  STOP_PROFILE;
 }

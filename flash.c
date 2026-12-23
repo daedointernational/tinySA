@@ -130,6 +130,7 @@ config_recall(void)
 #ifdef TINYSA4
   if (config.wfm_1khz_harmonic > 100)   // v1.4-220 placed it on the old sd_icon_save byte (always >= 0x80)
     config.wfm_1khz_harmonic = 0;
+  config.ultra = true;                  // All radios need ultra, also on units saved without it
 #endif
 
   return 0;

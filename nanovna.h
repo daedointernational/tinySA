@@ -60,6 +60,7 @@
 #define __SCROLL__                // Add waterfall option
 #define __LEVEL_METER__
 #define __DRAW_LINE__
+#define __HIDE_SIDE_PANEL__       // No settings, SD card icon and battery left of the plot
 #define __ICONS__
 #define __MEASURE__
 #define __LINEARITY__             // Not available
