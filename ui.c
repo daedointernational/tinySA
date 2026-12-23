@@ -285,6 +285,18 @@ int btn_side(void)
   return false;
 }
 
+#ifdef __REMOTE_DESKTOP__
+static bool remote_jog_released = false;    // the last event came from a PC, nothing to wait for
+static uint8_t remote_jog = 0;
+
+void ui_remote_jog(int button)
+{
+  static const uint8_t event[] = {EVT_DOWN, EVT_UP, EVT_BUTTON_SINGLE_CLICK};
+  remote_jog = event[button];
+  operation_requested |= OP_LEVER;
+}
+#endif
+
 static int btn_check(void)
 {
   systime_t ticks;
@@ -312,11 +324,22 @@ static int btn_check(void)
     status |= (config.flip ? EVT_DOWN : EVT_UP);
   if (button_set & (1<<BIT_DOWN1))
     status |= (config.flip ? EVT_UP : EVT_DOWN);
+#ifdef __REMOTE_DESKTOP__
+  remote_jog_released = remote_jog != 0;
+  status |= remote_jog;
+  remote_jog = 0;
+#endif
   return status;
 }
 
 static int btn_wait_release(void)
 {
+#ifdef __REMOTE_DESKTOP__
+  if (remote_jog_released) {
+    remote_jog_released = false;
+    return 0;
+  }
+#endif
   while (TRUE) {
 #ifdef __WATCHDOG__
     wdgReset(&WDGD1);
@@ -498,6 +521,11 @@ touch_check(void)
     }
 #ifdef __REMOTE_DESKTOP__
     remote_mouse_down = 0;
+    remote_touch_unseen = false;
+  } else if (remote_touch_unseen) {     // a fast click can be released before it is seen here
+    remote_touch_unseen = false;
+    if (remote_mouse_down == 0) remote_mouse_down = 2;    // the position is in pixels
+    stat = 1;
   } else {
     stat = remote_mouse_down == 1;
 #endif
@@ -8140,6 +8168,11 @@ ui_mode_menu(void)
   }
   draw_menu();
   redraw_request|=REDRAW_BATTERY|REDRAW_CAL_STATUS;
+}
+
+bool ui_is_normal(void)
+{
+  return ui_mode == UI_NORMAL;
 }
 
 // Open the menu from the normal screen: the radio selection, BACK gives the main menu

@@ -326,6 +326,8 @@ typedef struct {
   int16_t h;
 } remote_region_t;
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
+extern bool remote_touch_unseen;    // a remote touch the UI did not see yet, also if it is released already
+void ui_remote_jog(int button);      // 0 = left, 1 = right, 2 = click
 #endif
 
 #ifdef __CAPTURE_RLE8__
@@ -1059,6 +1061,15 @@ void plot_into_index(measurement_t measured);
 void draw_frequencies(void);
 void draw_all(bool flush);
 bool is_channel_overlay_active(void);
+const char *digi_active_profile_label(void);
+
+typedef struct {
+  int16_t x, y;      // top left of the free part, below the channel names
+  int16_t width;
+  int16_t bottom;    // the first line below the plot, the waterfall can follow
+  int16_t grid;      // pixels of one division, get_trace_scale() dB
+} plot_position_t;
+bool get_plot_position(plot_position_t *p);
 bool select_channel_overlay(int touch_x, int touch_y);
 bool is_digi_channels_overlay_enabled(void);
 bool is_digi_profile_active(int profile);
@@ -1694,6 +1705,7 @@ void set_numeric_value(void);
 void ui_measure(int m, int argc, char *argv[]);
 
 void ui_mode_normal(void);
+bool ui_is_normal(void);
 void ui_mode_menu(void);
 void menu_push_lowoutput(void);
 void menu_push_highoutput(void);

@@ -77,9 +77,11 @@ static volatile uint8_t shell_function_flags; // CMD_xxx of shell_function: CMD_
 #ifdef __UI_OFF__
 #define CMD_UI_ON       16    // needs the user at the tinySA: ui on before it runs (with CMD_WAIT_MUTEX)
 #define CMD_BINARY      32    // binary reply: no "ui on" notice in front of it
+#define CMD_BACKGROUND  64    // does not touch the sweep, a pending touch or lever event stays
 #else
 #define CMD_UI_ON       0
 #define CMD_BINARY      0
+#define CMD_BACKGROUND  64    // does not touch the sweep, a pending touch or lever event stays
 #endif
 
 //#define ENABLED_DUMP
@@ -445,13 +447,35 @@ toggle_sweep(void)
 }
 
 // Shell commands output
+// The sweep thread sends the screen to a PC while the shell thread answers its commands: without
+// this lock the text could end up in the middle of the pixels. Not recursive.
+static volatile bool shell_stream_locked = false;
+static void shell_stream_lock(void)
+{
+  while (true) {
+    chSysLock();
+    bool free = !shell_stream_locked;
+    shell_stream_locked = true;
+    chSysUnlock();
+    if (free) return;
+    chThdSleep(1);
+  }
+}
+
+static void shell_stream_unlock(void)
+{
+  shell_stream_locked = false;
+}
+
 int shell_printf(const char *fmt, ...)
 {
   if (shell_stream == NULL) return 0;
   va_list ap;
   int formatted_bytes = 0;
   va_start(ap, fmt);
+  shell_stream_lock();
   formatted_bytes = chvprintf(shell_stream, fmt, ap);
+  shell_stream_unlock();
   va_end(ap);
   return formatted_bytes;
 }
@@ -464,7 +488,9 @@ int usage_printf(const char *fmt, ...)
   int formatted_bytes = 0;
   va_start(ap, fmt);
   shell_printf("usage: ");
+  shell_stream_lock();
   formatted_bytes += chvprintf(shell_stream, fmt, ap);
+  shell_stream_unlock();
   va_end(ap);
   return formatted_bytes;
 }
@@ -1025,25 +1051,35 @@ VNA_SHELL_FUNCTION(cmd_remark)
 
 #ifdef __REMOTE_DESKTOP__
 uint8_t remote_mouse_down = false;
+bool remote_touch_unseen = false;
 uint8_t auto_capture = false;
 #ifdef __REFRESH_RLE__
 uint8_t remote_hold = false;
 static bool send_region_rle8(remote_region_t *rd, const pixel_t *px);
 #endif
 
+// Write a part of a region. A PC that stops reading would block the tinySA: stop sending then
+static bool region_write(const void *buf, uint32_t size)
+{
+  if (auto_capture && chnWriteTimeout((BaseChannel *)shell_stream, buf, size, MS2ST(1000)) == size)
+    return true;
+  auto_capture = false;
+  return false;
+}
+
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size)
 {
 #ifdef __REFRESH_RLE__
   if (remote_hold) return;
 #endif
-  if (SDU1.config->usbp->state == USB_ACTIVE) {
+  if (SDU1.config->usbp->state == USB_ACTIVE && shell_stream) {
+    shell_stream_lock();
 #ifdef __REFRESH_RLE__
-    if (auto_capture == 2 && rd->new_str[0] == 'b' && send_region_rle8(rd, (const pixel_t *)buf))
-      return;
+    if (!(auto_capture == 2 && rd->new_str[0] == 'b' && send_region_rle8(rd, (const pixel_t *)buf)))
 #endif
-    streamWrite(shell_stream, (void*) rd, sizeof(remote_region_t));
-    streamWrite(shell_stream, (void*) buf, size);
-    streamWrite(shell_stream, (void*)"ch> ", 4);
+      if (region_write(rd, sizeof(remote_region_t)) && region_write(buf, size))
+        region_write("ch> ", 4);
+    shell_stream_unlock();
   }
   else
     auto_capture = false;
@@ -1065,6 +1101,7 @@ VNA_SHELL_FUNCTION(cmd_touch)
 {
   if (argc != 2) return;
   touch_set(my_atoi(argv[0]), my_atoi(argv[1]));
+  remote_touch_unseen |= remote_mouse_down != 1;
   remote_mouse_down = 1;
   handle_touch_interrupt();
 }
@@ -1077,6 +1114,68 @@ VNA_SHELL_FUNCTION(cmd_release)
   handle_touch_interrupt();
 }
 
+// The jog button: jog left|right|click
+VNA_SHELL_FUNCTION(cmd_jog)
+{
+  int m = generic_option_cmd("jog", "left|right|click", argc, argv[0]);
+  if (m >= 0)
+    ui_remote_jog(m);
+}
+
+#endif
+
+#ifdef TINYSA4
+// Select a radio as in the RADIO menu
+VNA_SHELL_FUNCTION(cmd_radio)
+{
+  if (argc == 0) {
+    shell_printf("%s" VNA_SHELL_NEWLINE_STR, digi_active_profile_label());
+    return;
+  }
+  int m = generic_option_cmd("radio", "w|x|n|b|j|off", argc, argv[0]);
+  if (m < 0) return;
+  if (setting.mode != M_LOW)
+    set_mode(M_LOW);
+  ui_mode_normal();
+  switch (m) {
+  case 0: apply_digi_24_preset(); break;
+  case 1: apply_digi_868_preset(); break;
+  case 2: apply_digi_900_preset(); break;
+  case 3: apply_digi_915_preset(); break;
+  case 4: apply_digi_920_jp_preset(); break;
+  default: set_digi_channels_overlay(false);
+  }
+}
+
+VNA_SHELL_FUNCTION(cmd_waterfall)
+{
+  int m = generic_option_cmd("waterfall", "off|on|big", argc, argv[0]);
+  if (m < 0) return;
+  static const uint8_t size[] = {W_OFF, W_BIG, W_SUPER};
+  setting.waterfall = size[m];
+  if (setting.waterfall != W_OFF)
+    setting.level_meter = false;
+  set_level_meter_or_waterfall();
+  ui_mode_normal();
+}
+
+// All settings a PC shows, on one line
+VNA_SHELL_FUNCTION(cmd_state)
+{
+  (void)argc;
+  (void)argv;
+  shell_printf("state mode=%d radio=%c start=%D stop=%D points=%d rbw=%d rbwauto=%d",
+               setting.mode, digi_active_profile_label()[0], get_sweep_frequency(ST_START),
+               get_sweep_frequency(ST_STOP), sweep_points, (int)actual_rbw_x10, setting.rbw_x10 == 0);
+  shell_printf(" lna=%d att=%d attauto=%d ref=%d refauto=%d scale=%d speed=%d spur=%d",
+               setting.extra_lna, (int)get_attenuation(), setting.auto_attenuation, (int)get_trace_refpos(),
+               setting.auto_reflevel, (int)get_trace_scale(), setting.step_delay_mode, setting.spur_removal);
+  plot_position_t p;
+  bool plot = get_plot_position(&p);
+  shell_printf(" paused=%d waterfall=%d menu=%d sd=%d plot=%d,%d,%d,%d,%d" VNA_SHELL_NEWLINE_STR,
+               is_paused(), setting.waterfall, !ui_is_normal(), SD_Inserted(),
+               p.x, p.y, plot ? p.width : 0, p.bottom, p.grid);
+}
 #endif
 
 #ifdef __UI_OFF__
@@ -1262,9 +1361,9 @@ static bool send_region_rle8(remote_region_t *rd, const pixel_t *px)
     return false;
   uint16_t size = capture_colors * sizeof(pixel_t);
   memcpy(rd->new_str, "rle8\r\n", sizeof(rd->new_str));
-  streamWrite(shell_stream, (void *)rd, sizeof(remote_region_t));
-  streamWrite(shell_stream, (void *)&size, sizeof(size));
-  streamWrite(shell_stream, (void *)capture_palette, size);
+  region_write((void *)rd, sizeof(remote_region_t));
+  region_write((void *)&size, sizeof(size));
+  region_write((void *)capture_palette, size);
   uint8_t *index = (uint8_t *)&rle8_buf[32];
   for (k = 0, c = ~px[0]; k < n; k += m) {             // LCD_WIDTH indices at a time, packed in place
     m = n - k < LCD_WIDTH ? n - k : LCD_WIDTH;
@@ -1273,9 +1372,9 @@ static bool send_region_rle8(remote_region_t *rd, const pixel_t *px)
         i = capture_palette_find(c = *px);
       index[x] = i;
     }
-    streamWrite(shell_stream, (void *)rle8_buf, packbits(index, (uint8_t *)rle8_buf, m));
+    region_write((void *)rle8_buf, packbits(index, (uint8_t *)rle8_buf, m));
   }
-  streamWrite(shell_stream, (void *)"ch> ", 4);
+  region_write((void *)"ch> ", 4);
   return true;
 }
 #endif
@@ -1311,6 +1410,28 @@ VNA_SHELL_FUNCTION(cmd_capture)
   }
 #endif
 }
+
+#ifdef __REMOTE_DESKTOP__
+#ifdef TINYSA4
+// Send the whole screen as regions, a PC needs it once to follow the changes sent by "refresh rle"
+VNA_SHELL_FUNCTION(cmd_snapshot)
+{
+  (void)argc;
+  (void)argv;
+  bool ok = true;
+  for (int y = 0; y < LCD_HEIGHT; y++) {     // read all rows, the LCD read is one stream
+    uint16_t *row = capture_read_row(spi_buffer, y);
+    remote_region_t rd = {"bulk\r\n", 0, y, LCD_WIDTH, 1};
+    if (ok && auto_capture)
+      send_region(&rd, (uint8_t *)row, LCD_WIDTH * sizeof(pixel_t));
+    else
+      ok = false;
+  }
+  if (!ok)
+    shell_printf("refresh is off" VNA_SHELL_NEWLINE_STR);
+}
+#endif
+#endif
 
 #ifdef ENABLE_SD_CARD_CMD
 #ifndef __USE_SD_CARD__
@@ -1387,6 +1508,42 @@ VNA_SHELL_FUNCTION(cmd_sd_read)
 //    goto error;
   f_close(fs_file);
   return;
+}
+
+// The PC sends the file after "ready". "OK" when all of it is on the card
+VNA_SHELL_FUNCTION(cmd_sd_write)
+{
+  if (argc != 2 || argv[0][0] == '?') {
+    usage_printf("sd_write {filename} {size}\r\n");
+    return;
+  }
+  uint8_t *buf = (uint8_t *)spi_buffer;
+  uint32_t left = my_atoui(argv[1]);
+  if (cmd_sd_card_mount() != FR_OK)
+    return;
+  FRESULT res = f_open(fs_file, argv[0], FA_CREATE_ALWAYS | FA_WRITE);
+  if (res != FR_OK) {
+    shell_printf("err: (%d) can not create the file\r\n", res);
+    return;
+  }
+  shell_printf("ready\r\n");
+  while (left > 0) {
+    UINT size = left < 512 ? left : 512, written = 0;
+    if (chnReadTimeout((BaseChannel *)shell_stream, buf, size, S2ST(3)) != size)
+      break;
+    if (res == FR_OK)                         // after an error only take the rest of the file
+      res = f_write(fs_file, buf, size, &written);
+    if (res == FR_OK && written != size)
+      res = FR_DENIED;                        // the card is full
+    left -= size;
+  }
+  FRESULT closed = f_close(fs_file);
+  if (left == 0 && res == FR_OK && closed == FR_OK) {
+    shell_printf("OK\r\n");
+    return;
+  }
+  f_unlink(argv[0]);
+  shell_printf("err: (%d) %s\r\n", res, left ? "timeout" : "write");
 }
 
 VNA_SHELL_FUNCTION(cmd_sd_delete)
@@ -2879,8 +3036,12 @@ static const VNAShellCommand commands[] =
     {"capture"     , cmd_capture     , CMD_WAIT_MUTEX | CMD_RUN_IN_UI | CMD_BINARY},
 #ifdef __REMOTE_DESKTOP__
     {"refresh"     , cmd_refresh     , CMD_DISK_OK},
-    {"touch"       , cmd_touch       , CMD_DISK_OK},
-    {"release"     , cmd_release     , CMD_DISK_OK},
+    {"touch"       , cmd_touch       , CMD_DISK_OK | CMD_BACKGROUND},
+    {"release"     , cmd_release     , CMD_DISK_OK | CMD_BACKGROUND},
+    {"jog"         , cmd_jog         , CMD_DISK_OK | CMD_BACKGROUND},
+#ifdef TINYSA4
+    {"snapshot"    , cmd_snapshot    , CMD_WAIT_MUTEX | CMD_RUN_IN_UI},
+#endif
 #endif
 #ifdef __UI_OFF__
     {"ui"          , cmd_ui          , CMD_WAIT_MUTEX},     // draws: runs in the sweep thread
@@ -2926,6 +3087,11 @@ static const VNAShellCommand commands[] =
     { "ultra", cmd_ultra,    CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
 //    { "ultra_start", cmd_ultra_start, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
 #endif
+#ifdef TINYSA4
+    { "radio", cmd_radio, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
+    { "waterfall", cmd_waterfall, CMD_WAIT_MUTEX | CMD_RUN_IN_LOAD },
+    { "state", cmd_state, CMD_DISK_OK | CMD_BACKGROUND },
+#endif
     { "load", cmd_load,   CMD_RUN_IN_LOAD },
     { "ext_gain", cmd_ext_gain, CMD_RUN_IN_LOAD},
     { "output", cmd_output,    CMD_RUN_IN_LOAD },
@@ -2943,6 +3109,7 @@ static const VNAShellCommand commands[] =
 #ifdef ENABLE_SD_CARD_CMD
     { "sd_list",   cmd_sd_list,   CMD_WAIT_MUTEX },
     { "sd_read",   cmd_sd_read,   CMD_WAIT_MUTEX | CMD_BINARY },
+    { "sd_write",  cmd_sd_write,  CMD_WAIT_MUTEX | CMD_BINARY },
     { "sd_delete", cmd_sd_delete, CMD_WAIT_MUTEX },
 #endif
 #ifdef __USE_USB_MSC__
@@ -3245,7 +3412,10 @@ static int VNAShell_readLine(char *line, int max_size)
     }
     // Others (skip) or too long - skip
     if (c < ' ' || j >= max_size - 1) continue;
-    if (shell_stream) streamPut(shell_stream, c); // Echo
+#ifdef __REMOTE_DESKTOP__
+    if (!auto_capture)                            // the program that shows the screen needs no echo
+#endif
+      if (shell_stream) streamPut(shell_stream, c); // Echo
     line[j++] = (char)c;
   }
   return 0;
@@ -3327,13 +3497,14 @@ static void VNAShell_executeLine(char *line)
         } while (shell_function);
       }
     } else {
-      operation_requested = false; // otherwise commands  will be aborted
+      if (!(cmd_flag & CMD_BACKGROUND))
+        operation_requested = false; // otherwise commands  will be aborted
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
       shell_printf(VNA_SHELL_PROMPT_STR);
 #ifdef __USE_USB_MSC__
-      if (dirty && !msc_disk_mode) {
+      if (dirty && !msc_disk_mode && !(cmd_flag & CMD_BACKGROUND)) {
 #else
-      if (dirty) {
+      if (dirty && !(cmd_flag & CMD_BACKGROUND)) {
 #endif
         chSysLock();
         operation_requested |= OP_CONSOLE;  // ensure output is updated: stop the sweep, not a lever event

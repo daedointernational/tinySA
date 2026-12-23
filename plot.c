@@ -194,6 +194,12 @@ void set_digi_channels_overlay(bool enabled) {
   redraw_request |= REDRAW_FREQUENCY;
 }
 
+// "-" if no radio is selected
+const char *digi_active_profile_label(void) {
+  const digi_profile_t *p = digi_channels_overlay ? digi_get_profile(digi_profile_index) : NULL;
+  return p ? p->label : "-";
+}
+
 void toggle_digi_channels_overlay(void) {
   if (digi_profile_index >= (uint8_t)DIGI_PROFILE_COUNT) digi_profile_index = 0;
   set_digi_channels_overlay(!digi_channels_overlay);
@@ -2658,6 +2664,17 @@ static void cell_draw_channel_overlay(int x0, int y0, int w, int h) {
                       channel_overlay_edge_x(profile, edge, plot_width) - x0,
                       GET_PALTETTE_COLOR(channel_overlay_edge_color(edge)));
   cell_draw_channel_scale(x0, y0, h, plot_width);
+}
+
+// Where the plot is on the screen, for a PC that draws over a copy of it. Returns false if the
+// position in the plot is not a frequency and a level
+bool get_plot_position(plot_position_t *p) {
+  p->x = OFFSETX;
+  p->y = channel_overlay_enabled() ? CHANNEL_HEADER_HEIGHT + 1 : 0;
+  p->width = plot_render_width();
+  p->bottom = graph_bottom;
+  p->grid = GRIDY;
+  return !FREQ_IS_CW() && !MODE_OUTPUT(setting.mode);
 }
 
 // Put the channel edges in a new line of the waterfall, they scroll down with it
