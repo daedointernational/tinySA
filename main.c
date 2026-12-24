@@ -470,6 +470,38 @@ static void shell_stream_unlock(void)
   shell_stream_locked = false;
 }
 
+// Write or read with a time limit. Not with chnWriteTimeout() and chnReadTimeout(): this ChibiOS is
+// built without them (DISABLE_TIME_FUNCTIONS), they call address 0. Use the queues of the stream.
+#ifdef __USE_SERIAL_CONSOLE__
+#define STREAM_IS_SERIAL  (shell_stream == (BaseSequentialStream *)&SD1)
+#else
+#define STREAM_IS_SERIAL  false
+#endif
+
+#ifdef __REMOTE_DESKTOP__
+static bool stream_write_timeout(const void *buf, uint32_t size, systime_t time)
+{
+#ifdef __USE_SERIAL_CONSOLE__
+  if (STREAM_IS_SERIAL)
+    return oqWriteTimeout(&SD1.oqueue, buf, size, time) == size;
+#endif
+  return SDU1.config->usbp->state == USB_ACTIVE && obqWriteTimeout(&SDU1.obqueue, buf, size, time) == size;
+}
+#endif
+
+#ifdef ENABLE_SD_CARD_CMD
+// Byte by byte: ibqReadTimeout() puts every USB buffer at the start of buf
+static bool stream_read_timeout(uint8_t *buf, uint32_t size, systime_t time)
+{
+  while (size--) {
+    msg_t c = STREAM_IS_SERIAL ? iqGetTimeout(&SD1.iqueue, time) : ibqGetTimeout(&SDU1.ibqueue, time);
+    if (c < MSG_OK) return false;
+    *buf++ = c;
+  }
+  return true;
+}
+#endif
+
 int shell_printf(const char *fmt, ...)
 {
   if (shell_stream == NULL) return 0;
@@ -1064,7 +1096,7 @@ static bool send_region_rle8(remote_region_t *rd, const pixel_t *px);
 // Write a part of a region. A PC that stops reading would block the tinySA: stop sending then
 static bool region_write(const void *buf, uint32_t size)
 {
-  if (auto_capture && chnWriteTimeout((BaseChannel *)shell_stream, buf, size, MS2ST(1000)) == size)
+  if (auto_capture && stream_write_timeout(buf, size, MS2ST(1000)))
     return true;
   auto_capture = false;
   return false;
@@ -1570,7 +1602,7 @@ VNA_SHELL_FUNCTION(cmd_sd_write)
   shell_printf("ready\r\n");
   while (left > 0) {
     UINT size = left < 512 ? left : 512, written = 0;
-    if (chnReadTimeout((BaseChannel *)shell_stream, buf, size, S2ST(3)) != size)
+    if (!stream_read_timeout(buf, size, S2ST(3)))
       break;
     if (res == FR_OK)                         // after an error only take the rest of the file
       res = f_write(fs_file, buf, size, &written);
