@@ -6436,7 +6436,7 @@ static volatile int dummy;
     markers[3].enabled = search_maximum(3, rf + (rf - lf), 10);
   } else if (setting.measurement == M_PHASE_NOISE  && markers[0].index > 10) {    //  ------------Phase noise measurement
     // Position phase noise marker at requested offset
-    set_marker_index(1, markers[0].index + (setting.mode == M_LOW ? WIDTH/4 : -WIDTH/4));
+    set_marker_index(1, markers[0].index + (setting.mode == M_LOW ? POINTS_COUNT/4 : -POINTS_COUNT/4));
   } else if ((setting.measurement == M_PASS_BAND || setting.measurement == M_WIDTH || setting.measurement == M_FM)  && markers[0].index > 10) {      // ----------------Pass band measurement
     int t1;
     int t2;

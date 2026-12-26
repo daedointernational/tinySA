@@ -6843,7 +6843,10 @@ redraw_cal_status:
   x = 0;
   y = OFFSETY;
   ili9341_set_background(LCD_BG_COLOR);
-  ili9341_fill(0, 0, OFFSETX, LCD_HEIGHT);
+#ifdef __HIDE_SIDE_PANEL__
+  if (current_menu_is_form())          // The plot begins at the left edge, only a form has space there
+#endif
+    ili9341_fill(0, 0, SIDE_WIDTH, LCD_HEIGHT);
   max_quick_menu = 0;
   if (MODE_OUTPUT(setting.mode)) {     // No cal status during output
 #ifdef TINYSA4
@@ -7814,14 +7817,14 @@ draw_menu_buttons(const menuitem_t *menu, uint32_t mask)
           lcd_printf(button_start+12 + 3 * MENU_FORM_WIDTH/5, y+button_height-9, "%+3.0FHz",  (float)setting.slider_span/10);
           lcd_printf(button_start+12 + 4 * MENU_FORM_WIDTH/5, y+button_height-9, "%+3.0FHz",  (float)setting.slider_span);
         } else if (m->data == KM_LOWOUTLEVEL) {
-          local_slider_positions = ((get_level() - level_min()) * (MENU_FORM_WIDTH-8)) / level_range() + OFFSETX+4;
+          local_slider_positions = ((get_level() - level_min()) * (MENU_FORM_WIDTH-8)) / level_range() + SIDE_WIDTH+4;
           lcd_printf(button_start+12 + 0 * MENU_FORM_WIDTH/5, y+button_height-9, "%+ddB", -10);
           lcd_printf(button_start+12 + 1 * MENU_FORM_WIDTH/5, y+button_height-9, "%+ddB",  -1);
           lcd_printf(button_start+12 + 2 * MENU_FORM_WIDTH/5, y+button_height-9, "Set");
           lcd_printf(button_start+12 + 3 * MENU_FORM_WIDTH/5, y+button_height-9, "%+ddB",   1);
           lcd_printf(button_start+12 + 4 * MENU_FORM_WIDTH/5, y+button_height-9, "%+ddB",  10);
         } else if (m->data == KM_HIGHOUTLEVEL) {
-          local_slider_positions = ((get_level() - level_min() ) * (MENU_FORM_WIDTH-8)) / level_range() + OFFSETX+4;
+          local_slider_positions = ((get_level() - level_min() ) * (MENU_FORM_WIDTH-8)) / level_range() + SIDE_WIDTH+4;
         }
         if (local_slider_positions){
           if (local_slider_positions < button_start)
@@ -7981,7 +7984,7 @@ menu_select_touch(const menuitem_t * m, int i, int pos)
         }
         chThdSleepMilliseconds(100);
       } else if (keypad == KM_LOWOUTLEVEL) {
-        uistat.value =  setting.external_gain + ((touch_x - OFFSETX+4) * level_range() ) / (MENU_FORM_WIDTH-8) + level_min() ;
+        uistat.value =  setting.external_gain + ((touch_x - SIDE_WIDTH+4) * level_range() ) / (MENU_FORM_WIDTH-8) + level_min() ;
         bool old_dBuV = setting.dBuV;
         setting.dBuV = false;
         set_keypad_value(keypad);
@@ -7989,7 +7992,7 @@ menu_select_touch(const menuitem_t * m, int i, int pos)
         draw_menu_mask(1<<i);
         perform(false, 0, get_sweep_frequency(ST_CENTER), false);
       } else if (keypad == KM_HIGHOUTLEVEL) {
-        set_level( (touch_x - OFFSETX+4) *(level_range()) / (MENU_FORM_WIDTH-8) + level_min() );
+        set_level( (touch_x - SIDE_WIDTH+4) *(level_range()) / (MENU_FORM_WIDTH-8) + level_min() );
         draw_menu_mask(1<<i);
         perform(false, 0, get_sweep_frequency(ST_CENTER), false);
       }
@@ -9060,11 +9063,11 @@ touch_marker_select(int touch_x, int touch_y)
 #endif
   int selected_marker = 0;
 #ifdef TINYSA4
-  if (current_menu_is_form() || touch_x > LCD_WIDTH-MENU_BUTTON_WIDTH || touch_x < 25 || touch_y > max_y)
+  if (current_menu_is_form() || touch_x > LCD_WIDTH-MENU_BUTTON_WIDTH || touch_x < OFFSETX - 5 || touch_y > max_y)
     return FALSE;
   selected_marker = (touch_y/15)<<1;
 #else
-  if (current_menu_is_form() || touch_x > LCD_WIDTH-MENU_BUTTON_WIDTH || touch_x < 25 || touch_y > 30)
+  if (current_menu_is_form() || touch_x > LCD_WIDTH-MENU_BUTTON_WIDTH || touch_x < OFFSETX - 5 || touch_y > 30)
     return FALSE;
   if (touch_y > 15)
     selected_marker = 2;

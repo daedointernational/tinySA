@@ -34,6 +34,9 @@ static void cell_draw_marker_info(int x0, int y0);
 static void cell_grid_line_info(int x0, int y0);
 static void cell_blit_bitmap(int x, int y, uint16_t w, uint16_t h, const uint8_t *bitmap);
 static void draw_battery_status(void);
+#ifdef __HIDE_SIDE_PANEL__
+static void cell_draw_battery(int x0, int y0);
+#endif
 static void update_waterfall(void);
 static int channel_overlay_trace(void);
 static bool channel_overlay_enabled(void);
@@ -1703,6 +1706,9 @@ static void draw_cell(int m, int n) {
   cell_draw_test_info(x0, y0);
 #endif
   cell_draw_channel_overlay(x0, y0, w, h);
+#ifdef __HIDE_SIDE_PANEL__
+  cell_draw_battery(x0, y0);
+#endif
   //  PULSE;
 #if 0
 // Draw reference position (<10 system ticks for all screen calls)
@@ -1806,8 +1812,11 @@ draw_all(bool flush)
     draw_cal_status();  // calculates the actual sweep time, must be before
                         // draw_frequencies
   if (redraw_request & REDRAW_FREQUENCY) draw_frequencies();
+  if (redraw_request & (REDRAW_AREA | REDRAW_FREQUENCY)) {
+    draw_channel_overlay();
+    redraw_request |= REDRAW_BATTERY;   // the warning is below the level scale, which was erased
+  }
   if (redraw_request & REDRAW_BATTERY) draw_battery_status();
-  if (redraw_request & (REDRAW_AREA | REDRAW_FREQUENCY)) draw_channel_overlay();
   redraw_request = 0;
 }
 
@@ -2742,6 +2751,7 @@ void draw_frequencies(void) {
     ili9341_fill(FREQUENCIES_XPOS1, CHART_BOTTOM, LCD_WIDTH - FREQUENCIES_XPOS1,
                  LCD_HEIGHT - CHART_BOTTOM);
     int idx = 0;
+    trace_into_index_x_array(trace_index_x, sweep_points);
     do {
       int next_idx = idx;
       int b = getBand(idx);
@@ -2755,7 +2765,7 @@ void draw_frequencies(void) {
         else
           plot_printf(buf1, sizeof(buf1), "%.3QHz %5.1QHz/", setting.bands[b].start + (setting.frequency_offset - FREQUENCY_SHIFT), grid_span);
       }
-      ili9341_drawstring(buf1, FREQUENCIES_XPOS1+idx, FREQUENCIES_YPOS);
+      ili9341_drawstring(buf1, FREQUENCIES_XPOS1+trace_index_x[idx], FREQUENCIES_YPOS);
       idx = next_idx;
     } while (idx < sweep_points - 10);
     return;
@@ -2813,6 +2823,53 @@ void draw_frequencies(void) {
 #define BATTERY_WARNING_LEVEL   3300
 #define BATTERY_MID_LEVEL       3900
 
+// Prepare battery bitmap image, 8 pixels wide. Returns its height
+static int battery_bitmap(uint8_t *bitmap, int16_t vbat)
+{
+  int x = 0;
+  // Battery top
+  bitmap[x++] = 0b00000000;
+  bitmap[x++] = 0b00111100;
+  bitmap[x++] = 0b00111100;
+  bitmap[x++] = 0b11111111;
+  // Fill battery status
+  for (int power=BATTERY_TOP_LEVEL; power > BATTERY_BOTTOM_LEVEL; ){
+    if ((x&3) == 0) {bitmap[x++] = 0b10000001; continue;}
+    bitmap[x++] = (power > vbat) ? 0b10000001 : // Empty line
+                                   0b10111101;  // Full line
+    power-=100;
+  }
+  // Battery bottom
+  bitmap[x++] = 0b10000001;
+  bitmap[x++] = 0b11111111;
+  return x;
+}
+
+#ifdef __HIDE_SIDE_PANEL__
+// The battery is only shown as low battery warning, at the bottom right: below the level scale,
+// beside a form, or in the corner of a plot without level scale
+static int16_t battery_low = 0;         // mV, 0 if it is not low
+
+static bool battery_in_plot(void) {
+  return area_width != 0 && !channel_overlay_enabled();
+}
+
+// Drawn with the cells of the plot: on the LCD after the cells it flashes
+static void cell_draw_battery(int x0, int y0) {
+  if (battery_low == 0 || !battery_in_plot()) return;
+  int x = area_width - SIDE_WIDTH - x0;
+  int y = area_height - BATTERY_HEIGHT - y0;
+  if (x >= CELLWIDTH || y >= CELLHEIGHT || y + BATTERY_HEIGHT <= 0) return;
+
+  uint8_t bitmap[24];
+  int height = battery_bitmap(bitmap, battery_low);
+  cell_fill(x, y, x + SIDE_WIDTH, y + BATTERY_HEIGHT, GET_PALTETTE_COLOR(LCD_BG_COLOR));
+  ili9341_set_foreground(LCD_LOW_BAT_COLOR);
+  cell_blit_bitmap(x + 9, y, 8, height, bitmap);
+  cell_printf(x + 3, y + height + 3, FONT_s "%.2fv", battery_low / 1000.0);
+}
+#endif
+
 static void draw_battery_status(void)
 {
 #ifdef  __USE_SD_CARD__
@@ -2844,8 +2901,10 @@ static const uint8_t sd_icon [] = {
 //  ili9341_drawstring("-SD-", x, SD_CARD_START);
   }
   else{
+#ifndef __HIDE_SIDE_PANEL__
     ili9341_set_background(LCD_BG_COLOR);
     ili9341_fill(4, SD_CARD_START, 16, 16);
+#endif
     SD_PowerOff();
 #ifdef __DISABLE_HOT_INSERT__
     sd_card_inserted_at_boot = false;
@@ -2855,10 +2914,22 @@ static const uint8_t sd_icon [] = {
   int16_t vbat = adc_vbat_read();
   if (vbat <= 0)
     return;
+  int left = 0;
 #ifdef __HIDE_SIDE_PANEL__
-  if (vbat >= BATTERY_WARNING_LEVEL) {    // Only shown as low battery warning
-    ili9341_set_background(LCD_BG_COLOR);
-    ili9341_fill(0, BATTERY_START, OFFSETX, LCD_HEIGHT - BATTERY_START);
+  int16_t old = battery_low;
+  battery_low = vbat < BATTERY_WARNING_LEVEL ? vbat : 0;
+  if (battery_in_plot()) {
+    if (battery_low / 10 != old / 10)
+      invalidate_rect(area_width - SIDE_WIDTH, area_height - BATTERY_HEIGHT, area_width - 1,
+                      area_height - 1);
+    return;
+  }
+  left = (area_width ? OFFSETX + area_width : LCD_WIDTH) - SIDE_WIDTH + 2;
+  if (battery_low == 0) {
+    if (old) {
+      ili9341_set_background(LCD_BG_COLOR);
+      ili9341_fill(left, BATTERY_START, SIDE_WIDTH - 2, BATTERY_HEIGHT);
+    }
     return;
   }
 #endif
@@ -2867,27 +2938,11 @@ static const uint8_t sd_icon [] = {
   ili9341_set_foreground(vbat < BATTERY_WARNING_LEVEL ? LCD_LOW_BAT_COLOR : (vbat < BATTERY_MID_LEVEL ? LCD_TRACE_1_COLOR : LCD_NORMAL_BAT_COLOR));
   ili9341_set_background(LCD_BG_COLOR);
 
-  // Prepare battery bitmap image
-  // Battery top
-  int x = 0;
-  string_buf[x++] = 0b00000000;
-  string_buf[x++] = 0b00111100;
-  string_buf[x++] = 0b00111100;
-  string_buf[x++] = 0b11111111;
-  // Fill battery status
-  for (int power=BATTERY_TOP_LEVEL; power > BATTERY_BOTTOM_LEVEL; ){
-    if ((x&3) == 0) {string_buf[x++] = 0b10000001; continue;}
-    string_buf[x++] = (power > vbat) ? 0b10000001 : // Empty line
-                                       0b10111101;  // Full line
-    power-=100;
-  }
-  // Battery bottom
-  string_buf[x++] = 0b10000001;
-  string_buf[x++] = 0b11111111;
   // Draw battery
-  ili9341_blitBitmap(7, BATTERY_START, 8, x, string_buf);
+  int height = battery_bitmap(string_buf, vbat);
+  ili9341_blitBitmap(left + 7, BATTERY_START, 8, height, string_buf);
   plot_printf((char*)string_buf, sizeof string_buf, "%.2fv", vbat/1000.0);
-  ili9341_drawstring((char*)string_buf, 1, BATTERY_START+x+3);
+  ili9341_drawstring((char*)string_buf, left + 1, BATTERY_START+height+3);
 }
 
 void

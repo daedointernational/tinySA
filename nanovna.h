@@ -639,8 +639,14 @@ extern void tlv320aic3204_select(int channel);
  */
 
 // Offset of plot area
+#ifdef __HIDE_SIDE_PANEL__
+#define OFFSETX 0
+#else
 #define OFFSETX 30
+#endif
 #define OFFSETY 0
+// Width of the side panel, of the low battery warning and of the space left and right of a form
+#define SIDE_WIDTH 30
 
 #define NGRIDY 10
 // GRIDX calculated depends from frequency span
@@ -669,6 +675,7 @@ extern uint16_t graph_bottom;
 
 #define SD_CARD_START   (LCD_HEIGHT-40-20)
 #define BATTERY_START   (LCD_HEIGHT-40)
+#define BATTERY_HEIGHT  30
 
 #define WIDTH  (LCD_WIDTH - OFFSETX)
 #define HEIGHT (GRIDY*NGRIDY)
@@ -724,8 +731,8 @@ extern uint16_t graph_bottom;
 #else
 #define MESSAGE_BOX_WIDTH     180
 #endif
-// Form button (at center screen better be less LCD_WIDTH - 2*OFFSETX)
-#define MENU_FORM_WIDTH    (LCD_WIDTH - 2*OFFSETX)
+// Form button (at center screen better be less LCD_WIDTH - 2*SIDE_WIDTH)
+#define MENU_FORM_WIDTH    (LCD_WIDTH - 2*SIDE_WIDTH)
 
 // Num Input height at bottom
 #define NUM_INPUT_HEIGHT   32
